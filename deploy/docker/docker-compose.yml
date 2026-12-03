@@ -1,0 +1,26 @@
+services:
+    varco:
+        build:
+            context: ../..
+            dockerfile: deploy/docker/Dockerfile
+        container_name: varco
+        restart: unless-stopped
+        ports:
+            - "${VARCO_PORT:-8443}:8443"
+        environment:
+            VARCO_MODE: "${VARCO_MODE:-expose}"
+            VARCO_LISTEN: "0.0.0.0:8443"
+            VARCO_SANDBOX_DRIVER: "${VARCO_SANDBOX_DRIVER:-direct}"
+            VARCO_RELAY_URL: "${VARCO_RELAY_URL:-}"
+        volumes:
+            - varco_config:/etc/varco
+            - varco_state:/var/lib/varco
+            - "${VARCO_HOST_WORKSPACE:-./workspace}:/var/lib/varco/workspace"
+        cap_drop:
+            - ALL
+        security_opt:
+            - no-new-privileges:true
+
+volumes:
+    varco_config:
+    varco_state:

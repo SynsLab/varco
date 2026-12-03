@@ -1,0 +1,27 @@
+[Unit]
+Description=varco - OS-sandboxed gateway for AI agents
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=varco
+Group=varco
+ExecStart=/usr/local/bin/varco serve --config /etc/varco/varco.yaml
+Restart=on-failure
+RestartSec=3
+
+# OS confinement
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/varco
+ReadOnlyPaths=/etc/varco
+
+[Install]
+WantedBy=multi-user.target
