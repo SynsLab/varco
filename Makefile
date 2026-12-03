@@ -1,4 +1,4 @@
-.PHONY: build test fmt vet clean docker-build
+.PHONY: build test test-cover test-race fmt vet clean docker-build
 
 BIN_DIR ?= bin
 GO ?= go
@@ -10,6 +10,14 @@ build:
 
 test:
 	$(GO) test -v ./...
+
+test-cover:
+	$(GO) test -coverprofile=coverage.out ./...
+	$(GO) tool cover -func=coverage.out | tail -n 1
+	@rm -f coverage.out
+
+test-race:
+	CGO_ENABLED=1 $(GO) test -race -v ./...
 
 fmt:
 	$(GO) fmt ./...
