@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -17,12 +18,15 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/SynsLab/varco/internal/config"
+	"github.com/SynsLab/varco/internal/ws"
 )
 
 // Transport serves an http.Handler over a specific connectivity mode.
@@ -170,14 +174,107 @@ type RelayTransport struct {
 	agentID  string
 }
 
+// NewRelayTransport creates a RelayTransport for the given relay WebSocket URL and agent ID.
+func NewRelayTransport(relayURL, agentID string) *RelayTransport {
+	return &RelayTransport{relayURL: relayURL, agentID: agentID}
+}
+
 func (t *RelayTransport) Name() string { return "relay" }
 
-func (t *RelayTransport) Serve(ctx context.Context, _ http.Handler) error {
-	// V1 scaffold: outbound WebSocket / HTTP-upgrade tunnel to varco-relay.
-	// Keeps zero inbound ports open; reconnect loop with backoff is wired here.
-	log.Printf("varco relay transport configured for %s (agent_id=%s)", t.relayURL, t.agentID)
-	<-ctx.Done()
-	return nil
+func (t *RelayTransport) Serve(ctx context.Context, handler http.Handler) error {
+	agentID := t.agentID
+	if agentID == "" {
+		if h, err := os.Hostname(); err == nil && h != "" {
+			agentID = h
+		} else {
+			agentID = "default"
+		}
+	}
+
+	target := strings.TrimRight(t.relayURL, "/") + "/relay/connect?agent_id=" + agentID
+	backoff := time.Second
+	const maxBackoff = 30 * time.Second
+
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		err := t.serveOnce(ctx, target, handler)
+		if ctx.Err() != nil {
+			return nil
+		}
+		log.Printf("varco relay disconnected (%v); reconnecting in %s", err, backoff)
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(backoff):
+		}
+		if backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
+}
+
+func (t *RelayTransport) serveOnce(ctx context.Context, target string, handler http.Handler) error {
+	conn, err := ws.Dial(target, nil)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	go func() {
+		<-ctx.Done()
+		_ = conn.Close()
+	}()
+
+	log.Printf("varco relay connected to %s", target)
+
+	for {
+		var msg ws.TunnelMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			return err
+		}
+		if msg.Kind != "req" {
+			continue
+		}
+
+		go func(m ws.TunnelMessage) {
+			req, err := http.NewRequestWithContext(ctx, m.Method, m.Path, bytes.NewReader(m.Body))
+			if err != nil {
+				_ = conn.WriteJSON(ws.TunnelMessage{
+					ID:     m.ID,
+					Kind:   "resp",
+					Status: http.StatusBadRequest,
+					Body:   []byte(err.Error()),
+				})
+				return
+			}
+			for k, vals := range m.Headers {
+				for _, v := range vals {
+					req.Header.Add(k, v)
+				}
+			}
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			res := rec.Result()
+			defer res.Body.Close()
+
+			resp := ws.TunnelMessage{
+				ID:      m.ID,
+				Kind:    "resp",
+				Status:  res.StatusCode,
+				Headers: res.Header,
+				Body:    rec.Body.Bytes(),
+			}
+			_ = conn.WriteJSON(resp)
+		}(msg)
+	}
 }
 
 // EnsureSelfSignedCert creates an ECDSA P-256 self-signed TLS certificate if missing and autoGen is true.
