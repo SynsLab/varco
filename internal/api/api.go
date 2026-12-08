@@ -13,7 +13,8 @@ import (
 	"github.com/SynsLab/varco/internal/module"
 )
 
-const Version = "0.1.0"
+// Version is overridden at build time via -ldflags "-X github.com/SynsLab/varco/internal/api.Version=...".
+var Version = "0.1.0"
 
 // NewRouter builds the HTTP router with /healthz and auth-protected module endpoints.
 func NewRouter(mode string, ks *auth.KeyStore, reg *module.Registry) http.Handler {

@@ -21,7 +21,7 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - -s -w
+      - -s -w -X github.com/SynsLab/varco/internal/api.Version={{ .Version }}{{ if eq .Version "edge" }}-{{ .FullCommit }}{{ end }}
 
   - id: varco-relay
     main: ./cmd/varco-relay
@@ -37,7 +37,7 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - -s -w
+      - -s -w -X github.com/SynsLab/varco/internal/api.Version={{ .Version }}{{ if eq .Version "edge" }}-{{ .FullCommit }}{{ end }}
 
 archives:
   - id: raw-binaries

@@ -1,0 +1,60 @@
+name: Edge Release
+
+# Publishes rolling "edge" binaries on every push to main, so the one-line
+# installer can fetch a build of main before any tagged release exists:
+#   VARCO_VERSION=edge sh deploy/install.sh
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: edge-release
+  cancel-in-progress: true
+
+jobs:
+  edge:
+    name: Publish edge binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run tests
+        run: CGO_ENABLED=1 go test -race ./...
+
+      - name: Move (or create) edge tag
+        run: |
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
+          if git rev-parse -q --verify refs/tags/edge >/dev/null; then
+            git tag -f edge "$GITHUB_SHA"
+          else
+            git tag edge "$GITHUB_SHA"
+          fi
+          git push -f origin refs/tags/edge
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: release --clean --skip=validate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: edge
+
+      - name: Mark edge as pre-release
+        # Keeps the stable "latest" release pointing at the newest v* tag,
+        # never at the rolling edge build.
+        run: gh release edit edge --prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
