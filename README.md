@@ -76,7 +76,7 @@ make build
                                       +------------------------------------+
 ```
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full modular design and [`docs/SPEC.md`](docs/SPEC.md) for the API, CLI, and security specification.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full modular design, [`docs/SPEC.md`](docs/SPEC.md) for the API, CLI, and security specification, and [`docs/AGENT_TOOLS.md`](docs/AGENT_TOOLS.md) for a developer/AI-agent guide on connecting agents and building new tool modules.
 
 ---
 
@@ -104,6 +104,7 @@ varco/
 │   └── docker/             # Multi-stage Dockerfile & docker-compose.yml
 ├── docs/
 │   ├── ARCHITECTURE.md     # Modular architecture & extension guide
+│   ├── AGENT_TOOLS.md      # Developer/AI-agent guide: connect agents & build tool modules
 │   └── SPEC.md             # Technical specification (API, CLI, config, security)
 ├── Makefile
 └── go.mod
