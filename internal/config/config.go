@@ -1,3 +1,4 @@
+// Package config loads, validates and writes varco configuration.
 package config
 
 import (
@@ -129,7 +130,7 @@ sandbox:
 		cfg.Relay.AgentID,
 		cfg.Sandbox.Driver,
 	)
-	return os.WriteFile(path, []byte(content), 0o640)
+	return os.WriteFile(path, []byte(content), 0o600)
 }
 
 func (c Config) Validate() error {

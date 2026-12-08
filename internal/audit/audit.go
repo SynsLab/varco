@@ -1,3 +1,4 @@
+// Package audit writes an append-only JSON audit log.
 package audit
 
 import (
@@ -56,6 +57,6 @@ func (l *Logger) Log(ev Event) {
 	if err != nil {
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	_, _ = f.Write(append(line, '\n'))
 }

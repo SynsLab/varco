@@ -38,21 +38,50 @@ fi
 mkdir -p /etc/varco /var/lib/varco "$WORKSPACE"
 
 if [ "$VERSION" = "latest" ]; then
-  URL="https://github.com/${REPO}/releases/latest/download/varco_${OS}_${ARCH}"
+  BASE="https://github.com/${REPO}/releases/latest/download"
+elif [ "$VERSION" = "edge" ]; then
+  BASE="https://github.com/${REPO}/releases/download/edge"
 else
-  URL="https://github.com/${REPO}/releases/download/${VERSION}/varco_${OS}_${ARCH}"
+  BASE="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
+FILE="varco_${OS}_${ARCH}"
+URL="${BASE}/${FILE}"
 
 echo "[varco] Downloading ${URL}..."
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
 if command -v curl >/dev/null 2>&1; then
-  curl -fsSL "$URL" -o /usr/local/bin/varco
+  curl -fsSL "$URL" -o "$TMP/$FILE"
+  curl -fsSL "${BASE}/checksums.txt" -o "$TMP/checksums.txt"
 elif command -v wget >/dev/null 2>&1; then
-  wget -qO /usr/local/bin/varco "$URL"
+  wget -qO "$TMP/$FILE" "$URL"
+  wget -qO "$TMP/checksums.txt" "${BASE}/checksums.txt"
 else
   echo "Error: curl or wget is required." >&2
   exit 1
 fi
-chmod 0755 /usr/local/bin/varco
+
+# Verify the binary against the release checksums (falls back to a warning if
+# sha256sum is unavailable, e.g. minimal BusyBox images).
+if command -v sha256sum >/dev/null 2>&1; then
+  want="$(grep " ${FILE}\$" "$TMP/checksums.txt" | awk '{print $1}')"
+  if [ -z "$want" ]; then
+    echo "Error: no checksum found for ${FILE} in checksums.txt." >&2
+    exit 1
+  fi
+  got="$(sha256sum "$TMP/$FILE" | awk '{print $1}')"
+  if [ "$want" != "$got" ]; then
+    echo "Error: checksum mismatch for ${FILE}." >&2
+    echo "  expected: $want" >&2
+    echo "  actual:   $got" >&2
+    exit 1
+  fi
+  echo "[varco] Checksum verified."
+else
+  echo "Warning: sha256sum not found, skipping checksum verification." >&2
+fi
+
+install -m 0755 "$TMP/$FILE" /usr/local/bin/varco
 
 chown -R varco:varco /etc/varco /var/lib/varco "$WORKSPACE"
 

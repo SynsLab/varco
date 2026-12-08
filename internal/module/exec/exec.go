@@ -1,3 +1,4 @@
+// Package execmod provides the command execution module.
 package execmod
 
 import (

@@ -1,9 +1,11 @@
+// Package api builds the HTTP router and MCP stdio server.
 package api
 
 import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,7 +15,8 @@ import (
 	"github.com/SynsLab/varco/internal/module"
 )
 
-const Version = "0.1.0"
+// Version is overridden at build time via -ldflags "-X github.com/SynsLab/varco/internal/api.Version=...".
+var Version = "0.1.0"
 
 // NewRouter builds the HTTP router with /healthz and auth-protected module endpoints.
 func NewRouter(mode string, ks *auth.KeyStore, reg *module.Registry) http.Handler {
@@ -127,7 +130,7 @@ func ServeMCPStdio(ctx context.Context, reg *module.Registry) error {
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil && err != io.EOF {
+	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
 	return nil

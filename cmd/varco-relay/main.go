@@ -1,3 +1,4 @@
+// Command varco-relay is a WebSocket relay that proxies HTTP requests to connected varco agents.
 package main
 
 import (
@@ -217,6 +218,7 @@ func main() {
 
 	log.Printf("varco-relay listening on %s", *listen)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("varco-relay: %v", err)
+		stop()
+		log.Fatalf("varco-relay: %v", err) //nolint:gocritic // stop() is called explicitly above
 	}
 }

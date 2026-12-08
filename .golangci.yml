@@ -1,0 +1,38 @@
+version: "2"
+
+run:
+  timeout: 3m
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - copyloopvar
+    - errname
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - nilerr
+    - noctx
+    - revive
+    - unconvert
+    - unparam
+
+  settings:
+    revive:
+      rules:
+        - name: package-comments
+        - name: exported
+          disabled: true # per-symbol doc comments on every exported name are not required
+    gosec:
+      excludes:
+        - G104 # Errors intentionally ignored in best-effort audit/cleanup paths
+        - G204 # Subprocess launching is varco's core exec/sandbox/tunnel functionality
+        - G304 # File paths are validated by sandbox.ResolveWorkspacePath
+        - G401 # SHA-1 is required by RFC 6455 Sec-WebSocket-Accept
+        - G505 # SHA-1 import is solely for RFC 6455 WebSocket handshake
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

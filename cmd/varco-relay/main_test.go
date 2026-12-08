@@ -22,12 +22,46 @@ import (
 )
 
 func TestRelayEndToEnd(t *testing.T) {
-	// 1. Start varco-relay hub on an ephemeral httptest server.
 	hub := NewRelayHub()
 	relaySrv := httptest.NewServer(hub.Handler())
 	defer relaySrv.Close()
 
-	// 2. Build a real varco API router (auth + policy + fs + exec).
+	// Relay /healthz
+	hzResp, err := getURL(relaySrv.URL + "/healthz")
+	if err != nil || hzResp.StatusCode != http.StatusOK {
+		t.Fatalf("relay /healthz failed: %v", err)
+	}
+	_ = hzResp.Body.Close()
+
+	// Offline agent -> 502
+	offResp, err := getURL(relaySrv.URL + "/agents/unknown/healthz")
+	if err != nil || offResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 for offline agent, got resp=%v err=%v", offResp, err)
+	}
+	_ = offResp.Body.Close()
+
+	// Missing agent_id in /agents/ -> 400
+	badPathResp, err := getURL(relaySrv.URL + "/agents/")
+	if err != nil || badPathResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty agent_id path, got resp=%v err=%v", badPathResp, err)
+	}
+	_ = badPathResp.Body.Close()
+
+	// Missing agent_id on /relay/connect -> 400
+	badConnResp, err := getURL(relaySrv.URL + "/relay/connect")
+	if err != nil || badConnResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing agent_id query, got resp=%v err=%v", badConnResp, err)
+	}
+	_ = badConnResp.Body.Close()
+
+	// Non-websocket /relay/connect?agent_id=x -> 400
+	nonWSResp, err := getURL(relaySrv.URL + "/relay/connect?agent_id=x")
+	if err != nil || nonWSResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-ws upgrade, got resp=%v err=%v", nonWSResp, err)
+	}
+	_ = nonWSResp.Body.Close()
+
+	// Build a real varco API router (auth + policy + fs + exec).
 	stateDir := t.TempDir()
 	workspace := t.TempDir()
 	ks := auth.NewKeyStore(stateDir)
@@ -48,7 +82,7 @@ func TestRelayEndToEnd(t *testing.T) {
 	)
 	router := api.NewRouter("relay", ks, reg)
 
-	// 3. Connect varco daemon outbound via WebSocket RelayTransport.
+	// Connect varco daemon outbound via WebSocket RelayTransport.
 	wsURL := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
 	tr := transport.NewRelayTransport(wsURL, "vm-test-1")
 
@@ -58,10 +92,9 @@ func TestRelayEndToEnd(t *testing.T) {
 		_ = tr.Serve(ctx, router)
 	}()
 
-	// Wait briefly for the agent to register on the relay hub.
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		resp, err := http.Get(relaySrv.URL + "/agents/vm-test-1/healthz")
+		resp, err := getURL(relaySrv.URL + "/agents/vm-test-1/healthz?ping=1")
 		if err == nil && resp.StatusCode == http.StatusOK {
 			_ = resp.Body.Close()
 			break
@@ -75,9 +108,9 @@ func TestRelayEndToEnd(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// 4. Write a file through the WebSocket relay with Bearer auth.
+	// Write a file through the WebSocket relay with Bearer auth.
 	writeBody := `{"path":"hello.txt","content":"varco-ws-ok"}`
-	req, _ := http.NewRequest(http.MethodPost, relaySrv.URL+"/agents/vm-test-1/v1/fs/write", bytes.NewBufferString(writeBody))
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, relaySrv.URL+"/agents/vm-test-1/v1/fs/write", bytes.NewBufferString(writeBody))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 
@@ -90,8 +123,8 @@ func TestRelayEndToEnd(t *testing.T) {
 		t.Fatalf("expected 200 on fs/write, got %d", res.StatusCode)
 	}
 
-	// 5. Read it back through the WebSocket relay.
-	readReq, _ := http.NewRequest(http.MethodPost, relaySrv.URL+"/agents/vm-test-1/v1/fs/read", bytes.NewBufferString(`{"path":"hello.txt"}`))
+	// Read it back through the WebSocket relay.
+	readReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, relaySrv.URL+"/agents/vm-test-1/v1/fs/read", bytes.NewBufferString(`{"path":"hello.txt"}`))
 	readReq.Header.Set("Authorization", "Bearer "+token)
 	readReq.Header.Set("Content-Type", "application/json")
 
@@ -99,7 +132,7 @@ func TestRelayEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fs/read through relay: %v", err)
 	}
-	defer readRes.Body.Close()
+	defer func() { _ = readRes.Body.Close() }()
 	if readRes.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on fs/read, got %d", readRes.StatusCode)
 	}
@@ -113,4 +146,12 @@ func TestRelayEndToEnd(t *testing.T) {
 	if out.Content != "varco-ws-ok" {
 		t.Fatalf("expected content %q, got %q", "varco-ws-ok", out.Content)
 	}
+}
+
+func getURL(url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+	return http.DefaultClient.Do(req)
 }

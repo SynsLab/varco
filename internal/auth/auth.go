@@ -1,3 +1,4 @@
+// Package auth manages API key generation and verification.
 package auth
 
 import (

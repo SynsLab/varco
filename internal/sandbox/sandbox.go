@@ -1,3 +1,4 @@
+// Package sandbox runs commands directly or inside bubblewrap and resolves workspace paths.
 package sandbox
 
 import (
@@ -24,11 +25,11 @@ type ExecRequest struct {
 
 // ExecResult holds the outcome of a sandboxed command execution.
 type ExecResult struct {
-	ExitCode   int   `json:"exit_code"`
+	ExitCode   int    `json:"exit_code"`
 	Stdout     string `json:"stdout"`
 	Stderr     string `json:"stderr"`
-	DurationMs int64 `json:"duration_ms"`
-	TimedOut   bool  `json:"timed_out"`
+	DurationMs int64  `json:"duration_ms"`
+	TimedOut   bool   `json:"timed_out"`
 }
 
 // Runner executes commands inside an OS-confined workspace.
