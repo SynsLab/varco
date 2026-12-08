@@ -1,4 +1,4 @@
-FROM golang:1.23-alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /src
 COPY go.mod ./
@@ -8,9 +8,10 @@ COPY internal/ ./internal/
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/varco ./cmd/varco \
     && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/varco-relay ./cmd/varco-relay
 
-FROM alpine:3.20
+FROM alpine:3.23
 
 RUN apk add --no-cache ca-certificates bubblewrap \
+    && apk upgrade --no-cache \
     && addgroup -S varco \
     && adduser -S -G varco -H -s /sbin/nologin varco \
     && mkdir -p /etc/varco /var/lib/varco/workspace \

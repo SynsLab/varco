@@ -1,3 +1,4 @@
+// Package sandbox runs commands directly or inside bubblewrap and resolves workspace paths.
 package sandbox
 
 import (

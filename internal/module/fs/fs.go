@@ -1,3 +1,4 @@
+// Package fsmod provides the filesystem module.
 package fsmod
 
 import (
@@ -250,7 +251,7 @@ func (m *Module) writeFile(req WriteRequest) (WriteResponse, error) {
 			return WriteResponse{}, fmt.Errorf("create parent dirs: %w", err)
 		}
 	}
-	if err := os.WriteFile(target, []byte(req.Content), 0o640); err != nil {
+	if err := os.WriteFile(target, []byte(req.Content), 0o600); err != nil {
 		return WriteResponse{}, fmt.Errorf("write file: %w", err)
 	}
 	return WriteResponse{

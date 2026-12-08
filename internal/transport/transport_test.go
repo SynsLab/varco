@@ -87,7 +87,11 @@ func TestLocalAndExposeServe(t *testing.T) {
 
 	var resp *http.Response
 	for i := 0; i < 40; i++ {
-		resp, err = http.Get("http://" + localAddr + "/healthz")
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+localAddr+"/healthz", http.NoBody)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		resp, err = http.DefaultClient.Do(req)
 		if err == nil {
 			break
 		}
@@ -123,11 +127,15 @@ func TestLocalAndExposeServe(t *testing.T) {
 
 	insecureClient := &http.Client{
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // test uses a self-signed certificate
 		},
 	}
 	for i := 0; i < 40; i++ {
-		resp, err = insecureClient.Get("https://" + tlsAddr + "/healthz")
+		req, reqErr := http.NewRequestWithContext(ctx2, http.MethodGet, "https://"+tlsAddr+"/healthz", http.NoBody)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		resp, err = insecureClient.Do(req)
 		if err == nil {
 			break
 		}
@@ -194,7 +202,7 @@ func TestRelayServeOnceRoundTrip(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 
 		// Non-req message (ignored)
 		_ = conn.WriteJSON(ws.TunnelMessage{ID: "0", Kind: "noop"})

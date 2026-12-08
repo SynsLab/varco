@@ -2,6 +2,7 @@ package ws_test
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +19,7 @@ func TestWebSocketRoundTripAndSizes(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 
 		// Send a ping first to exercise client ReadJSON Ping->Pong handling.
 		_ = conn.WriteFrame(ws.OpPing, []byte("hi"))
@@ -43,7 +44,7 @@ func TestWebSocketRoundTripAndSizes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	// Small (<126 bytes), medium (126..65535), and large (>65535) payloads
 	for _, size := range []int{10, 300, 70000} {
@@ -119,9 +120,9 @@ func TestWebSocketUpgradeAndDialErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	var dummy map[string]any
-	if err := c.ReadJSON(&dummy); err != io.EOF {
+	if err := c.ReadJSON(&dummy); !errors.Is(err, io.EOF) {
 		t.Fatalf("expected io.EOF on OpClose, got %v", err)
 	}
 }

@@ -1,3 +1,4 @@
+// Command varco is the agent daemon and CLI for remote file and command execution.
 package main
 
 import (
@@ -111,7 +112,7 @@ func runInit(args []string) error {
 	}
 
 	if _, err := os.Stat(cfg.Policy); os.IsNotExist(err) {
-		if err := os.WriteFile(cfg.Policy, []byte(policy.DefaultYAML()), 0o640); err != nil {
+		if err := os.WriteFile(cfg.Policy, []byte(policy.DefaultYAML()), 0o600); err != nil {
 			return fmt.Errorf("write default policy: %w", err)
 		}
 	}

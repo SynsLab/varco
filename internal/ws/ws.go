@@ -1,3 +1,4 @@
+// Package ws implements a minimal RFC 6455 WebSocket client and server.
 package ws
 
 import (

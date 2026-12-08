@@ -1,3 +1,4 @@
+// Package transport serves varco over HTTP, TLS, tunnel and relay transports.
 package transport
 
 import (
@@ -197,12 +198,12 @@ func (t *RelayTransport) Serve(ctx context.Context, handler http.Handler) error 
 
 	for {
 		if ctx.Err() != nil {
-			return nil
+			return nil //nolint:nilerr // context cancellation is a graceful shutdown
 		}
 
 		err := t.serveOnce(ctx, target, handler)
 		if ctx.Err() != nil {
-			return nil
+			return nil //nolint:nilerr // context cancellation is a graceful shutdown
 		}
 		log.Printf("varco relay disconnected (%v); reconnecting in %s", err, backoff)
 
@@ -225,7 +226,7 @@ func (t *RelayTransport) serveOnce(ctx context.Context, target string, handler h
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	go func() {
 		<-ctx.Done()
@@ -263,7 +264,7 @@ func (t *RelayTransport) serveOnce(ctx context.Context, target string, handler h
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 			res := rec.Result()
-			defer res.Body.Close()
+			defer func() { _ = res.Body.Close() }()
 
 			resp := ws.TunnelMessage{
 				ID:      m.ID,
@@ -327,11 +328,11 @@ func EnsureSelfSignedCert(certFile, keyFile string, autoGen bool) (string, error
 		return "", err
 	}
 
-	certOut, err := os.OpenFile(certFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	certOut, err := os.OpenFile(certFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return "", err
 	}
-	defer certOut.Close()
+	defer func() { _ = certOut.Close() }()
 	if err := pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: derBytes}); err != nil {
 		return "", err
 	}
@@ -344,7 +345,7 @@ func EnsureSelfSignedCert(certFile, keyFile string, autoGen bool) (string, error
 	if err != nil {
 		return "", err
 	}
-	defer keyOut.Close()
+	defer func() { _ = keyOut.Close() }()
 	if err := pem.Encode(keyOut, &pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}); err != nil {
 		return "", err
 	}

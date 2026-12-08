@@ -20,6 +20,11 @@ linters:
     - unparam
 
   settings:
+    revive:
+      rules:
+        - name: package-comments
+        - name: exported
+          disabled: true # per-symbol doc comments on every exported name are not required
     gosec:
       excludes:
         - G104 # Errors intentionally ignored in best-effort audit/cleanup paths

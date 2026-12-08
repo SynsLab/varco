@@ -1,3 +1,4 @@
+// Package policy evaluates exec and filesystem access policies.
 package policy
 
 import (

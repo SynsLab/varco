@@ -14,7 +14,7 @@ import (
 func TestResolveWorkspacePath(t *testing.T) {
 	ws := t.TempDir()
 	sub := filepath.Join(ws, "sub")
-	if err := os.MkdirAll(sub, 0o755); err != nil {
+	if err := os.MkdirAll(sub, 0o750); err != nil {
 		t.Fatal(err)
 	}
 
@@ -141,7 +141,7 @@ func TestBwrapDriverConstruction(t *testing.T) {
 	// Put a fake "bwrap" script in PATH to test BwrapRunner construction and execution.
 	binDir := t.TempDir()
 	fakeBwrap := filepath.Join(binDir, "bwrap")
-	if err := os.WriteFile(fakeBwrap, []byte("#!/bin/sh\necho bwrap_ok\n"), 0o755); err != nil {
+	if err := os.WriteFile(fakeBwrap, []byte("#!/bin/sh\necho bwrap_ok\n"), 0o700); err != nil { //nolint:gosec // fake bwrap script must be executable
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))

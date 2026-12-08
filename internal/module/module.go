@@ -1,3 +1,4 @@
+// Package module defines the module interface and registry.
 package module
 
 import (

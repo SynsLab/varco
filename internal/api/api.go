@@ -1,9 +1,11 @@
+// Package api builds the HTTP router and MCP stdio server.
 package api
 
 import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -128,7 +130,7 @@ func ServeMCPStdio(ctx context.Context, reg *module.Registry) error {
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil && err != io.EOF {
+	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
 	return nil
