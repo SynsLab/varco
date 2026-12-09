@@ -4,16 +4,19 @@ package policy
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 )
 
-// Policy defines execution and filesystem guardrails.
+// Policy defines execution, filesystem, and network guardrails.
 type Policy struct {
-	Exec ExecPolicy `yaml:"exec"`
-	FS   FSPolicy   `yaml:"fs"`
+	Exec    ExecPolicy    `yaml:"exec"`
+	FS      FSPolicy      `yaml:"fs"`
+	Network NetworkPolicy `yaml:"network"`
 }
 
 type ExecPolicy struct {
@@ -30,6 +33,15 @@ type FSPolicy struct {
 	MaxFileBytes int64    `yaml:"max_file_bytes"`
 }
 
+type NetworkPolicy struct {
+	Enabled          bool     `yaml:"enabled"`
+	AllowDomains     []string `yaml:"allow_domains"`
+	DenyDomains      []string `yaml:"deny_domains"`
+	BlockPrivateIPs  bool     `yaml:"block_private_ips"`
+	MaxResponseBytes int64    `yaml:"max_response_bytes"`
+	MaxTimeoutSec    int      `yaml:"max_timeout_sec"`
+}
+
 // Default returns a safe baseline policy.
 func Default() Policy {
 	return Policy{
@@ -43,6 +55,12 @@ func Default() Policy {
 			AllowPaths:   []string{"."},
 			DenyPaths:    []string{".git/hooks", ".env"},
 			MaxFileBytes: 5 * 1024 * 1024, // 5 MiB
+		},
+		Network: NetworkPolicy{
+			Enabled:          true,
+			BlockPrivateIPs:  true,
+			MaxResponseBytes: 5 * 1024 * 1024, // 5 MiB
+			MaxTimeoutSec:    30,
 		},
 	}
 }
@@ -70,6 +88,14 @@ fs:
     - ".git/hooks"
     - ".env"
   max_file_bytes: 5242880
+
+network:
+  enabled: true
+  allow_domains: []
+  deny_domains: []
+  block_private_ips: true
+  max_response_bytes: 5242880
+  max_timeout_sec: 30
 `
 }
 
@@ -140,6 +166,81 @@ func (p Policy) AllowPath(relPath string) error {
 	return fmt.Errorf("path %q is outside allow_paths", clean)
 }
 
+// AllowURL validates an outbound HTTP(S) URL against network policy.
+func (p Policy) AllowURL(rawURL string) (*url.URL, error) {
+	if !p.Network.Enabled {
+		return nil, errors.New("outbound network access is disabled by policy")
+	}
+
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("URL scheme %q is not allowed (expected http or https)", u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return nil, errors.New("URL host cannot be empty")
+	}
+
+	for _, denied := range p.Network.DenyDomains {
+		if matchDomain(host, denied) {
+			return nil, fmt.Errorf("domain %q is denied by policy", host)
+		}
+	}
+
+	if len(p.Network.AllowDomains) > 0 {
+		allowedMatch := false
+		for _, allowed := range p.Network.AllowDomains {
+			if matchDomain(host, allowed) {
+				allowedMatch = true
+				break
+			}
+		}
+		if !allowedMatch {
+			return nil, fmt.Errorf("domain %q is not in allow_domains", host)
+		}
+	}
+
+	if p.Network.BlockPrivateIPs {
+		if ip := net.ParseIP(host); ip != nil && IsPrivateOrReservedIP(ip) {
+			return nil, fmt.Errorf("IP address %q is blocked by private-IP policy", host)
+		}
+	}
+
+	return u, nil
+}
+
+// IsPrivateOrReservedIP reports whether ip is loopback, private, link-local, multicast, or unspecified.
+func IsPrivateOrReservedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+func matchDomain(host, pattern string) bool {
+	p := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(pattern, ".")))
+	if p == "" {
+		return false
+	}
+	if strings.HasPrefix(p, "*.") {
+		suffix := strings.TrimPrefix(p, "*.")
+		return host == suffix || strings.HasSuffix(host, "."+suffix)
+	}
+	return host == p || strings.HasSuffix(host, "."+p)
+}
+
 func parsePolicyYAML(raw string, p *Policy) {
 	var section, listKey string
 	for _, line := range strings.Split(raw, "\n") {
@@ -158,6 +259,10 @@ func parsePolicyYAML(raw string, p *Policy) {
 				p.FS.AllowPaths = append(p.FS.AllowPaths, item)
 			case "fs.deny_paths":
 				p.FS.DenyPaths = append(p.FS.DenyPaths, item)
+			case "network.allow_domains":
+				p.Network.AllowDomains = append(p.Network.AllowDomains, item)
+			case "network.deny_domains":
+				p.Network.DenyDomains = append(p.Network.DenyDomains, item)
 			}
 			continue
 		}
@@ -187,6 +292,10 @@ func parsePolicyYAML(raw string, p *Policy) {
 				p.FS.AllowPaths = nil
 			case "fs.deny_paths":
 				p.FS.DenyPaths = nil
+			case "network.allow_domains":
+				p.Network.AllowDomains = nil
+			case "network.deny_domains":
+				p.Network.DenyDomains = nil
 			}
 			continue
 		}
@@ -211,6 +320,21 @@ func parsePolicyYAML(raw string, p *Policy) {
 			if key == "max_file_bytes" {
 				if n, err := strconv.ParseInt(val, 10, 64); err == nil && n > 0 {
 					p.FS.MaxFileBytes = n
+				}
+			}
+		case "network":
+			switch key {
+			case "enabled":
+				p.Network.Enabled = val == "true"
+			case "block_private_ips":
+				p.Network.BlockPrivateIPs = val == "true"
+			case "max_response_bytes":
+				if n, err := strconv.ParseInt(val, 10, 64); err == nil && n > 0 {
+					p.Network.MaxResponseBytes = n
+				}
+			case "max_timeout_sec":
+				if n, err := strconv.Atoi(val); err == nil && n > 0 {
+					p.Network.MaxTimeoutSec = n
 				}
 			}
 		}

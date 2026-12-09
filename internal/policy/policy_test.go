@@ -1,6 +1,7 @@
 package policy_test
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -123,5 +124,94 @@ fs:
 	p.FS.AllowPaths = nil
 	if err := p.AllowPath("README.md"); err != nil {
 		t.Fatalf("expected README.md allowed when allow_paths empty: %v", err)
+	}
+}
+
+func TestNetworkPolicy(t *testing.T) {
+	// Default policy allows outbound public URLs and blocks private IPs
+	def := policy.Default()
+	if !def.Network.Enabled || !def.Network.BlockPrivateIPs {
+		t.Fatalf("unexpected default network policy: %+v", def.Network)
+	}
+	if _, err := def.AllowURL("https://api.github.com/repos"); err != nil {
+		t.Fatalf("expected public HTTPS URL allowed by default, got %v", err)
+	}
+	for _, bad := range []string{
+		"ftp://example.com/file",
+		"file:///etc/passwd",
+		"http://",
+		"http://127.0.0.1:8080/health",
+		"http://10.0.0.1/internal",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::1]:8080/",
+	} {
+		if _, err := def.AllowURL(bad); err == nil {
+			t.Fatalf("expected %q to be denied by default policy", bad)
+		}
+	}
+
+	// Custom network policy parsed from YAML
+	dir := t.TempDir()
+	polPath := filepath.Join(dir, "net_policy.yaml")
+	yamlContent := `
+network:
+  enabled: true
+  allow_domains:
+    - "*.github.com"
+    - example.org
+  deny_domains:
+    - gist.github.com
+    - evil.com
+  block_private_ips: false
+  max_response_bytes: 1024
+  max_timeout_sec: 12
+`
+	if err := os.WriteFile(polPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := policy.Load(polPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !p.Network.Enabled || p.Network.BlockPrivateIPs || p.Network.MaxResponseBytes != 1024 || p.Network.MaxTimeoutSec != 12 {
+		t.Fatalf("unexpected parsed network policy: %+v", p.Network)
+	}
+
+	// Allowed wildcard & subdomain
+	for _, okURL := range []string{"https://api.github.com/users", "https://github.com", "https://sub.example.org/data"} {
+		if _, err := p.AllowURL(okURL); err != nil {
+			t.Fatalf("expected %q allowed, got %v", okURL, err)
+		}
+	}
+	// Denied takes precedence over allow_domains; unlisted domains rejected
+	for _, badURL := range []string{"https://gist.github.com/abc", "https://evil.com", "https://google.com"} {
+		if _, err := p.AllowURL(badURL); err == nil {
+			t.Fatalf("expected %q denied", badURL)
+		}
+	}
+
+	// Disabled network blocks everything
+	p.Network.Enabled = false
+	if _, err := p.AllowURL("https://api.github.com"); err == nil {
+		t.Fatal("expected error when network.enabled is false")
+	}
+}
+
+func TestIsPrivateOrReservedIP(t *testing.T) {
+	privateIPs := []string{"127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "::1", "fc00::1", "0.0.0.0"}
+	for _, s := range privateIPs {
+		if !policy.IsPrivateOrReservedIP(net.ParseIP(s)) {
+			t.Fatalf("expected %s to be treated as private/reserved", s)
+		}
+	}
+	if !policy.IsPrivateOrReservedIP(nil) {
+		t.Fatal("expected nil IP to be treated as private/reserved")
+	}
+	publicIPs := []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"}
+	for _, s := range publicIPs {
+		if policy.IsPrivateOrReservedIP(net.ParseIP(s)) {
+			t.Fatalf("expected %s to be public", s)
+		}
 	}
 }

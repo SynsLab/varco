@@ -18,6 +18,7 @@ import (
 	"github.com/SynsLab/varco/internal/module"
 	execmod "github.com/SynsLab/varco/internal/module/exec"
 	fsmod "github.com/SynsLab/varco/internal/module/fs"
+	netmod "github.com/SynsLab/varco/internal/module/net"
 	"github.com/SynsLab/varco/internal/policy"
 	"github.com/SynsLab/varco/internal/sandbox"
 	"github.com/SynsLab/varco/internal/transport"
@@ -202,11 +203,20 @@ func runStatus(args []string) error {
 		return err
 	}
 	ks := auth.NewKeyStore(cfg.StateDir)
+	netStatus := "unknown"
+	if pol, err := policy.Load(cfg.Policy); err == nil {
+		if pol.Network.Enabled {
+			netStatus = "enabled"
+		} else {
+			netStatus = "disabled"
+		}
+	}
 	fmt.Printf("varco %s\n", api.Version)
 	fmt.Printf("  Mode      : %s\n", cfg.Mode)
 	fmt.Printf("  Listen    : %s\n", cfg.Listen)
 	fmt.Printf("  Workspace : %s\n", cfg.Workspace)
 	fmt.Printf("  Sandbox   : %s\n", cfg.Sandbox.Driver)
+	fmt.Printf("  Network   : %s\n", netStatus)
 	fmt.Printf("  Key Init  : %t\n", ks.Exists())
 	return nil
 }
@@ -241,7 +251,9 @@ func buildRuntime(cfgPath string) (config.Config, *module.Registry, *auth.KeySto
 	if err := os.MkdirAll(cfg.Workspace, 0o750); err != nil {
 		return cfg, nil, nil, fmt.Errorf("ensure workspace: %w", err)
 	}
-	runner, err := sandbox.New(cfg.Sandbox.Driver, cfg.Workspace)
+	runner, err := sandbox.NewWithOptions(cfg.Sandbox.Driver, cfg.Workspace, sandbox.Options{
+		AllowNetwork: pol.Network.Enabled,
+	})
 	if err != nil {
 		return cfg, nil, nil, err
 	}
@@ -252,6 +264,7 @@ func buildRuntime(cfgPath string) (config.Config, *module.Registry, *auth.KeySto
 	reg := module.NewRegistry(
 		execmod.New(runner, pol, aud),
 		fsmod.New(cfg.Workspace, pol, aud),
+		netmod.New(cfg.Workspace, pol, aud),
 	)
 	return cfg, reg, ks, nil
 }

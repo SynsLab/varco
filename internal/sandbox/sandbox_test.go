@@ -171,3 +171,39 @@ func TestBwrapDriverConstruction(t *testing.T) {
 		t.Fatal("expected error for escaping cwd in BwrapRunner")
 	}
 }
+
+func TestBwrapNetworkIsolation(t *testing.T) {
+	ws := t.TempDir()
+	binDir := t.TempDir()
+	fakeBwrap := filepath.Join(binDir, "bwrap")
+	if err := os.WriteFile(fakeBwrap, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0o700); err != nil { //nolint:gosec // fake bwrap script must be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	// AllowNetwork: false -> --unshare-net present
+	isolated, err := sandbox.NewWithOptions("bwrap", ws, sandbox.Options{AllowNetwork: false})
+	if err != nil {
+		t.Fatalf("NewWithOptions(AllowNetwork: false): %v", err)
+	}
+	res, err := isolated.Run(context.Background(), sandbox.ExecRequest{Command: "curl"})
+	if err != nil {
+		t.Fatalf("Run isolated: %v", err)
+	}
+	if !strings.Contains(res.Stdout, "--unshare-net") {
+		t.Fatalf("expected --unshare-net in bwrap args, got:\n%s", res.Stdout)
+	}
+
+	// AllowNetwork: true -> --unshare-net absent
+	open, err := sandbox.NewWithOptions("bwrap", ws, sandbox.Options{AllowNetwork: true})
+	if err != nil {
+		t.Fatalf("NewWithOptions(AllowNetwork: true): %v", err)
+	}
+	res, err = open.Run(context.Background(), sandbox.ExecRequest{Command: "curl"})
+	if err != nil {
+		t.Fatalf("Run open: %v", err)
+	}
+	if strings.Contains(res.Stdout, "--unshare-net") {
+		t.Fatalf("did not expect --unshare-net when AllowNetwork=true, got:\n%s", res.Stdout)
+	}
+}
