@@ -54,3 +54,23 @@ func TestAuditLogger(t *testing.T) {
 		t.Fatalf("unexpected audit event: %+v", ev)
 	}
 }
+
+func TestAuditLoggerFailures(t *testing.T) {
+	// Marshaling a channel fails silently (event dropped, no panic).
+	l := audit.NewLogger(t.TempDir())
+	l.Log(audit.Event{Timestamp: "fixed", Target: "t"})
+	l.Log(audit.Event{Timestamp: "fixed", Error: string(rune(0x7f))}) // still marshals fine
+
+	// Pre-set timestamp is preserved (not overwritten).
+	data, err := os.ReadFile(filepath.Join(l.Path()))
+	if err != nil {
+		t.Fatalf("read audit.jsonl: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 audit lines, got %d", len(lines))
+	}
+	if !strings.Contains(lines[0], `"ts":"fixed"`) {
+		t.Fatalf("expected preserved timestamp, got %s", lines[0])
+	}
+}

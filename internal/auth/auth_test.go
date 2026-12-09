@@ -75,6 +75,43 @@ func TestKeyLifecycle(t *testing.T) {
 	}
 }
 
+func TestRotateFailurePaths(t *testing.T) {
+	// Rotate into an unwritable state dir fails with a create error.
+	unwritable := filepath.Join(t.TempDir(), "file.txt")
+	if err := os.WriteFile(unwritable, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Using a file as the parent dir triggers MkdirAll failure.
+	ksBad := auth.NewKeyStore(filepath.Join(unwritable, "sub"))
+	if _, err := ksBad.Rotate(); err == nil {
+		t.Fatal("expected Rotate to fail when state dir cannot be created")
+	}
+
+	// Rotate onto a read-only directory fails at write or commit.
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o750) }()
+	ksRO := auth.NewKeyStore(dir)
+	if _, err := ksRO.Rotate(); err == nil {
+		t.Fatal("expected Rotate to fail on read-only state dir")
+	}
+}
+
+func TestVerifyReadError(t *testing.T) {
+	// Pointing the KeyStore at a directory makes ReadFile fail with a
+	// non-ErrNotExist error, covering the generic read-failure branch.
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "auth.sha256"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ks := auth.NewKeyStore(dir)
+	if _, err := ks.Verify(auth.KeyPrefix + "x"); err == nil || !strings.Contains(err.Error(), "read key hash") {
+		t.Fatalf("expected read error, got %v", err)
+	}
+}
+
 func TestVerifyCorruptAndMiddleware(t *testing.T) {
 	dir := t.TempDir()
 	ks := auth.NewKeyStore(dir)

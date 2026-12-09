@@ -156,6 +156,48 @@ func TestNetModuleDisabledAndSSRFBlock(t *testing.T) {
 	}
 }
 
+func TestNetFetchInvalidMethodAndScheme(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	ws := t.TempDir()
+	pol := policy.Default()
+	pol.Network.BlockPrivateIPs = false
+	mod := netmod.New(ws, pol, audit.NewLogger(t.TempDir()))
+	tool := mod.MCPTools()[0]
+
+	// Disallowed HTTP method (PATCH is not in the allowed set)
+	if _, err := tool.Handler(context.Background(), json.RawMessage(`{"url":"`+srv.URL+`/x","method":"PATCH"}`)); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("expected method denial, got %v", err)
+	}
+
+	// Unsupported scheme
+	if _, err := tool.Handler(context.Background(), json.RawMessage(`{"url":"ftp://example.com/f"}`)); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("expected scheme denial, got %v", err)
+	}
+
+	// Malformed URL
+	if _, err := tool.Handler(context.Background(), json.RawMessage(`{"url":"://bad"}`)); err == nil {
+		t.Fatal("expected URL parse error")
+	}
+
+	// HEAD request succeeds
+	if _, err := tool.Handler(context.Background(), json.RawMessage(`{"url":"`+srv.URL+`/x","method":"head"}`)); err != nil {
+		t.Fatalf("expected lowercase head to succeed: %v", err)
+	}
+
+	// POST with custom headers and body
+	res, err := tool.Handler(context.Background(), json.RawMessage(`{"url":"`+srv.URL+`/x","method":"POST","headers":{"X-Token":"abc"},"body":"payload"}`))
+	if err != nil {
+		t.Fatalf("expected POST to succeed: %v", err)
+	}
+	if typed, ok := res.(netmod.FetchResponse); !ok || typed.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected POST result: %#v", res)
+	}
+}
+
 func TestNetFetchRedactsSignedURLs(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok"))

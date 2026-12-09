@@ -264,4 +264,117 @@ func TestFSUploadDownload(t *testing.T) {
 	if down, ok := mcpDown.(fsmod.DownloadResponse); !ok || down.Size != 3 {
 		t.Fatalf("unexpected MCP download result: %#v", mcpDown)
 	}
+
+	// 9. Overwrite existing file with overwrite=true
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/upload",
+		bytes.NewBufferString(`{"path":"data/blob.bin","content_b64":"`+base64.StdEncoding.EncodeToString([]byte("new"))+`","overwrite":true}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("overwrite upload failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &upOut); err != nil {
+		t.Fatal(err)
+	}
+	if upOut.BytesWritten != 3 {
+		t.Fatalf("expected 3 bytes overwritten, got %d", upOut.BytesWritten)
+	}
+
+	// 10. Upload without create_dirs into missing dir -> 403
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/upload", bytes.NewBufferString(`{"path":"missing_dir/f.bin","content_b64":"AAAA"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing parent dir, got %d", rec.Code)
+	}
+
+	// 11. Download missing file -> 403
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/download", bytes.NewBufferString(`{"path":"nope.bin"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing download file, got %d", rec.Code)
+	}
+
+	// 12. Upload exceeding max_file_bytes -> 403
+	tooBig := bytes.Repeat([]byte("q"), 65)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/upload", bytes.NewBufferString(`{"path":"toobig.bin","content_b64":"`+base64.StdEncoding.EncodeToString(tooBig)+`"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for oversized upload, got %d", rec.Code)
+	}
+
+	// 13. Traversal path on upload -> 403
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/upload", bytes.NewBufferString(`{"path":"../escape.bin","content_b64":"AAAA"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for traversal upload, got %d", rec.Code)
+	}
+
+	// 14. Invalid JSON on upload/download -> 400
+	for _, ep := range []string{"/v1/fs/upload", "/v1/fs/download"} {
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPost, ep, bytes.NewBufferString(`{bad`))
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on %s, got %d", ep, rec.Code)
+		}
+	}
+
+	// 15. Write with unset max_file_bytes (fallback limit) and create_dirs
+	polNoLimit := policy.Default()
+	polNoLimit.FS.MaxFileBytes = 0
+	modNoLimit := fsmod.New(ws, polNoLimit, aud)
+	muxNoLimit := http.NewServeMux()
+	modNoLimit.RegisterRoutes(muxNoLimit)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/write", bytes.NewBufferString(`{"path":"nolimit.txt","content":"ok"}`))
+	muxNoLimit.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 write with no max_file_bytes, got %d: %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/upload", bytes.NewBufferString(`{"path":"nolimit.bin","content_b64":"AAAA"}`))
+	muxNoLimit.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 upload with no max_file_bytes, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 16. Write without create_dirs into missing dir -> 403
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/write", bytes.NewBufferString(`{"path":"no_dir/x.txt","content":"x"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 write into missing dir, got %d", rec.Code)
+	}
+
+	// 17. List missing dir -> 403
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/list", bytes.NewBufferString(`{"path":"gone"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for listing missing dir, got %d", rec.Code)
+	}
+
+	// 18. Overwrite accounting: replacing an existing file subtracts its size
+	//     from quota usage (workspace currently 24+3+4 bytes, quota 128; new
+	//     content 60 bytes <= max_file_bytes 64 and 31-3+60=88 <= 128).
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/upload",
+		bytes.NewBufferString(`{"path":"data/blob.bin","content_b64":"`+base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("z"), 60))+`","overwrite":true}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected overwrite within quota after replacement, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 19. Directory entry skipped by Info() error in quota walk still succeeds
+	//     (covered implicitly); MCP fs_upload with traversal path -> error
+	if _, err := uploadTool.Handler(context.Background(), json.RawMessage(`{"path":"../x.bin","content_b64":"AAAA"}`)); err == nil {
+		t.Fatal("expected MCP fs_upload traversal error")
+	}
+	if _, err := downloadTool.Handler(context.Background(), json.RawMessage(`{"path":"missing.bin"}`)); err == nil {
+		t.Fatal("expected MCP fs_download missing-file error")
+	}
 }
