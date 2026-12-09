@@ -73,6 +73,34 @@ Response:
 }
 ```
 
+### `POST /v1/net/fetch`
+Perform a policy-controlled outbound HTTP(S) request (download, scrape, or external API call).
+
+Request:
+```json
+{
+  "url": "https://api.github.com/zen",
+  "method": "GET",
+  "headers": {"Accept": "application/json"},
+  "timeout_sec": 15,
+  "max_bytes": 1048576,
+  "save_path": "downloads/zen.txt"
+}
+```
+
+Response (`200 OK`):
+```json
+{
+  "url": "https://api.github.com/zen",
+  "status_code": 200,
+  "headers": {"Content-Type": "text/plain;charset=utf-8"},
+  "bytes_read": 44,
+  "truncated": false,
+  "saved_path": "downloads/zen.txt",
+  "duration_ms": 120
+}
+```
+
 ---
 
 ## 4. Policy Engine (`policy.yaml`)
@@ -94,11 +122,21 @@ fs:
   allow_paths: ["."]
   deny_paths: [".git/hooks", ".env"]
   max_file_bytes: 5242880
+
+network:
+  enabled: true
+  allow_domains: []
+  deny_domains: []
+  block_private_ips: true
+  max_response_bytes: 5242880
+  max_timeout_sec: 30
 ```
 
 - If `allow_commands` is non-empty, only listed base commands are permitted.
 - `deny_commands` always takes precedence over `allow_commands`.
 - All `fs` paths are normalized, resolved against the workspace root, and verified via `filepath.EvalSymlinks` to block `../` and symlink escapes.
+- When `network.enabled` is `false`, `POST /v1/net/fetch` (`net_fetch`) is denied, and the `bwrap` sandbox driver isolates `exec` commands with `--unshare-net` (note: the `direct` driver cannot unshare network namespaces without privileges).
+- `network.deny_domains` takes precedence over `network.allow_domains` (supports exact and `*.domain` wildcard matching), and `network.block_private_ips: true` blocks loopback, RFC1918/RFC4193 private, and link-local (`169.254.169.254`) IPs both pre-flight and after DNS resolution (including redirects).
 
 ---
 

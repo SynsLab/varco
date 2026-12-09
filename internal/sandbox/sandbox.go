@@ -32,13 +32,23 @@ type ExecResult struct {
 	TimedOut   bool   `json:"timed_out"`
 }
 
+// Options configures sandbox runner behavior.
+type Options struct {
+	AllowNetwork bool
+}
+
 // Runner executes commands inside an OS-confined workspace.
 type Runner interface {
 	Run(ctx context.Context, req ExecRequest) (ExecResult, error)
 }
 
-// New returns a Runner for the configured driver ("direct" or "bwrap").
+// New returns a Runner for the configured driver ("direct" or "bwrap") with network enabled.
 func New(driver, workspace string) (Runner, error) {
+	return NewWithOptions(driver, workspace, Options{AllowNetwork: true})
+}
+
+// NewWithOptions returns a Runner for the configured driver with explicit sandbox options.
+func NewWithOptions(driver, workspace string, opts Options) (Runner, error) {
 	absWS, err := filepath.Abs(workspace)
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace: %w", err)
@@ -50,7 +60,7 @@ func New(driver, workspace string) (Runner, error) {
 		if _, err := exec.LookPath("bwrap"); err != nil {
 			return nil, fmt.Errorf("bwrap driver selected but 'bwrap' binary not found: %w", err)
 		}
-		return &BwrapRunner{workspace: absWS}, nil
+		return &BwrapRunner{workspace: absWS, unshareNet: !opts.AllowNetwork}, nil
 	default:
 		return nil, fmt.Errorf("unknown sandbox driver %q", driver)
 	}
@@ -120,7 +130,8 @@ func (r *DirectRunner) Run(ctx context.Context, req ExecRequest) (ExecResult, er
 
 // BwrapRunner isolates each command in a bubblewrap mount/PID namespace.
 type BwrapRunner struct {
-	workspace string
+	workspace  string
+	unshareNet bool
 }
 
 func (r *BwrapRunner) Run(ctx context.Context, req ExecRequest) (ExecResult, error) {
@@ -148,8 +159,11 @@ func (r *BwrapRunner) Run(ctx context.Context, req ExecRequest) (ExecResult, err
 		"--chdir", "/workspace",
 		"--unshare-pid",
 		"--die-with-parent",
-		req.Command,
 	}
+	if r.unshareNet {
+		bwrapArgs = append(bwrapArgs, "--unshare-net")
+	}
+	bwrapArgs = append(bwrapArgs, req.Command)
 	bwrapArgs = append(bwrapArgs, req.Args...)
 
 	cmd := exec.CommandContext(runCtx, "bwrap", bwrapArgs...)
