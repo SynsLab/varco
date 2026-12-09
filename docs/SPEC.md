@@ -73,6 +73,39 @@ Response:
 }
 ```
 
+### `POST /v1/fs/upload`
+Upload a binary-safe file (base64) into the workspace.
+
+Request:
+```json
+{
+  "path": "data/report.pdf",
+  "content_b64": "JVBERi0xLj...",
+  "create_dirs": true,
+  "overwrite": false
+}
+```
+
+Response (`200 OK`):
+```json
+{"path": "data/report.pdf", "bytes_written": 1048576, "sha256": "9f86d0818..."}
+```
+
+- `content_b64` is standard base64; decoded size is capped by `fs.max_file_bytes`.
+- Without `overwrite: true`, uploading to an existing path returns `403`.
+- The total workspace size is capped by `fs.max_workspace_bytes` (fail-closed).
+
+### `POST /v1/fs/download`
+Download a file from the workspace as base64 with SHA-256 integrity.
+
+Request: `{"path": "data/report.pdf", "max_bytes": 1048576}`
+Response:
+```json
+{"path": "data/report.pdf", "content_b64": "JVBERi0xLj...", "size": 1048576, "sha256": "9f86d0818...", "truncated": false}
+```
+
+- `sha256` covers the **full file**; when `truncated: true` it does not match the returned (partial) content.
+
 ### `POST /v1/net/fetch`
 Perform a policy-controlled outbound HTTP(S) request (download, scrape, or external API call).
 
@@ -122,6 +155,7 @@ fs:
   allow_paths: ["."]
   deny_paths: [".git/hooks", ".env"]
   max_file_bytes: 5242880
+  max_workspace_bytes: 536870912
 
 network:
   enabled: true
@@ -135,8 +169,10 @@ network:
 - If `allow_commands` is non-empty, only listed base commands are permitted.
 - `deny_commands` always takes precedence over `allow_commands`.
 - All `fs` paths are normalized, resolved against the workspace root, and verified via `filepath.EvalSymlinks` to block `../` and symlink escapes.
+- `fs.max_workspace_bytes` caps total workspace disk usage; uploads and writes that would exceed it are rejected (fail-closed).
 - When `network.enabled` is `false`, `POST /v1/net/fetch` (`net_fetch`) is denied, and the `bwrap` sandbox driver isolates `exec` commands with `--unshare-net` (note: the `direct` driver cannot unshare network namespaces without privileges).
 - `network.deny_domains` takes precedence over `network.allow_domains` (supports exact and `*.domain` wildcard matching), and `network.block_private_ips: true` blocks loopback, RFC1918/RFC4193 private, and link-local (`169.254.169.254`) IPs both pre-flight and after DNS resolution (including redirects).
+- Signed URLs (S3 presigned, GCS signed, etc.) are permitted when their host is allowed; query strings and fragments are stripped from audit logs, error messages, and responses so signature credentials never persist.
 
 ---
 

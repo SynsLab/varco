@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,7 +107,7 @@ func (m *Module) handleFetch(w http.ResponseWriter, r *http.Request) {
 			Method:     r.Method,
 			Path:       r.URL.Path,
 			Action:     "net_fetch",
-			Target:     req.URL,
+			Target:     redactURL(req.URL),
 			Decision:   "deny",
 			Status:     http.StatusForbidden,
 			DurationMs: time.Since(start).Milliseconds(),
@@ -121,12 +122,35 @@ func (m *Module) handleFetch(w http.ResponseWriter, r *http.Request) {
 		Method:     r.Method,
 		Path:       r.URL.Path,
 		Action:     "net_fetch",
-		Target:     req.URL,
+		Target:     redactURL(res.URL),
 		Decision:   "allow",
 		Status:     http.StatusOK,
 		DurationMs: time.Since(start).Milliseconds(),
 	})
 	writeJSON(w, http.StatusOK, res)
+}
+
+// redactURL strips query string and fragment so signed URLs (query credentials)
+// never reach the audit log or error messages.
+func redactURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "unparseable-url"
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// sanitizeURLError removes the full request URL from transport errors
+// (url.Error embeds it verbatim, including signed query credentials).
+func sanitizeURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s %s: %w", urlErr.Op, redactURL(urlErr.URL), urlErr.Err)
+	}
+	return err
 }
 
 func (m *Module) fetch(ctx context.Context, req FetchRequest) (FetchResponse, error) {
@@ -193,7 +217,8 @@ func (m *Module) fetch(ctx context.Context, req FetchRequest) (FetchResponse, er
 	start := time.Now()
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return FetchResponse{}, fmt.Errorf("outbound request failed: %w", err)
+		// http errors embed the full URL (including signed query credentials); redact them.
+		return FetchResponse{}, fmt.Errorf("outbound request to %s failed: %w", redactURL(req.URL), sanitizeURLError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -215,7 +240,7 @@ func (m *Module) fetch(ctx context.Context, req FetchRequest) (FetchResponse, er
 	}
 
 	out := FetchResponse{
-		URL:        resp.Request.URL.String(),
+		URL:        redactURL(resp.Request.URL.String()),
 		StatusCode: resp.StatusCode,
 		Headers:    respHeaders,
 		BytesRead:  int64(len(data)),

@@ -3,11 +3,16 @@ package fsmod
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/SynsLab/varco/internal/audit"
@@ -55,6 +60,33 @@ type ListResponse struct {
 	Entries []ListEntry `json:"entries"`
 }
 
+type UploadRequest struct {
+	Path       string `json:"path"`
+	ContentB64 string `json:"content_b64"`
+	CreateDirs bool   `json:"create_dirs,omitempty"`
+	// Overwrite replaces an existing file at Path (default: error if exists).
+	Overwrite bool `json:"overwrite,omitempty"`
+}
+
+type UploadResponse struct {
+	Path         string `json:"path"`
+	BytesWritten int64  `json:"bytes_written"`
+	SHA256       string `json:"sha256"`
+}
+
+type DownloadRequest struct {
+	Path     string `json:"path"`
+	MaxBytes int64  `json:"max_bytes,omitempty"`
+}
+
+type DownloadResponse struct {
+	Path      string `json:"path"`
+	Content   string `json:"content_b64"`
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256"`
+	Truncated bool   `json:"truncated"`
+}
+
 // Module implements /v1/fs/{read,write,list} and corresponding MCP tools.
 type Module struct {
 	workspace string
@@ -76,6 +108,8 @@ func (m *Module) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/fs/read", m.handleRead)
 	mux.HandleFunc("POST /v1/fs/write", m.handleWrite)
 	mux.HandleFunc("POST /v1/fs/list", m.handleList)
+	mux.HandleFunc("POST /v1/fs/upload", m.handleUpload)
+	mux.HandleFunc("POST /v1/fs/download", m.handleDownload)
 }
 
 func (m *Module) MCPTools() []module.MCPTool {
@@ -136,6 +170,46 @@ func (m *Module) MCPTools() []module.MCPTool {
 				return m.listDir(req)
 			},
 		},
+		{
+			Name:        "fs_upload",
+			Description: "Upload a binary-safe file (base64 content) into the confined workspace.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":        map[string]any{"type": "string"},
+					"content_b64": map[string]any{"type": "string", "description": "Base64-encoded file content"},
+					"create_dirs": map[string]any{"type": "boolean"},
+					"overwrite":   map[string]any{"type": "boolean"},
+				},
+				"required": []string{"path", "content_b64"},
+			},
+			Handler: func(_ context.Context, raw json.RawMessage) (any, error) {
+				var req UploadRequest
+				if err := json.Unmarshal(raw, &req); err != nil {
+					return nil, err
+				}
+				return m.uploadFile(req)
+			},
+		},
+		{
+			Name:        "fs_download",
+			Description: "Download a file from the confined workspace as base64 with SHA-256 integrity.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":      map[string]any{"type": "string"},
+					"max_bytes": map[string]any{"type": "integer"},
+				},
+				"required": []string{"path"},
+			},
+			Handler: func(_ context.Context, raw json.RawMessage) (any, error) {
+				var req DownloadRequest
+				if err := json.Unmarshal(raw, &req); err != nil {
+					return nil, err
+				}
+				return m.downloadFile(req)
+			},
+		},
 	}
 }
 
@@ -174,6 +248,34 @@ func (m *Module) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := m.listDir(req)
 	m.respond(w, r, start, "fs_list", req.Path, res, err)
+}
+
+func (m *Module) handleUpload(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	limit := m.policy.FS.MaxFileBytes
+	if limit <= 0 {
+		limit = 5 << 20
+	}
+	// Base64 inflates content by ~4/3; allow headroom for JSON overhead.
+	limit = limit + limit/3 + 65536
+	var req UploadRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
+	res, err := m.uploadFile(req)
+	m.respond(w, r, start, "fs_upload", req.Path, res, err)
+}
+
+func (m *Module) handleDownload(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	var req DownloadRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
+	res, err := m.downloadFile(req)
+	m.respond(w, r, start, "fs_download", req.Path, res, err)
 }
 
 func (m *Module) respond(w http.ResponseWriter, r *http.Request, start time.Time, action, target string, res any, err error) {
@@ -293,6 +395,114 @@ func (m *Module) listDir(req ListRequest) (ListResponse, error) {
 		Path:    rel,
 		Entries: out,
 	}, nil
+}
+
+func (m *Module) uploadFile(req UploadRequest) (UploadResponse, error) {
+	if err := m.policy.AllowPath(req.Path); err != nil {
+		return UploadResponse{}, err
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.ContentB64))
+	if err != nil {
+		return UploadResponse{}, fmt.Errorf("invalid base64 content: %w", err)
+	}
+	if m.policy.FS.MaxFileBytes > 0 && int64(len(data)) > m.policy.FS.MaxFileBytes {
+		return UploadResponse{}, fmt.Errorf("content exceeds max_file_bytes (%d)", m.policy.FS.MaxFileBytes)
+	}
+	if err := m.checkWorkspaceQuota(int64(len(data)), req.Path); err != nil {
+		return UploadResponse{}, err
+	}
+	target, err := sandbox.ResolveWorkspacePath(m.workspace, req.Path)
+	if err != nil {
+		return UploadResponse{}, err
+	}
+	if !req.Overwrite {
+		if _, err := os.Stat(target); err == nil {
+			return UploadResponse{}, fmt.Errorf("path %q already exists (set overwrite=true to replace)", req.Path)
+		}
+	}
+	if req.CreateDirs {
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			return UploadResponse{}, fmt.Errorf("create parent dirs: %w", err)
+		}
+	}
+	if err := os.WriteFile(target, data, 0o600); err != nil {
+		return UploadResponse{}, fmt.Errorf("write file: %w", err)
+	}
+	sum := sha256.Sum256(data)
+	return UploadResponse{
+		Path:         req.Path,
+		BytesWritten: int64(len(data)),
+		SHA256:       hex.EncodeToString(sum[:]),
+	}, nil
+}
+
+func (m *Module) downloadFile(req DownloadRequest) (DownloadResponse, error) {
+	if err := m.policy.AllowPath(req.Path); err != nil {
+		return DownloadResponse{}, err
+	}
+	target, err := sandbox.ResolveWorkspacePath(m.workspace, req.Path)
+	if err != nil {
+		return DownloadResponse{}, err
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		return DownloadResponse{}, fmt.Errorf("read file: %w", err)
+	}
+	size := int64(len(data))
+	maxBytes := req.MaxBytes
+	if maxBytes <= 0 || (m.policy.FS.MaxFileBytes > 0 && maxBytes > m.policy.FS.MaxFileBytes) {
+		maxBytes = m.policy.FS.MaxFileBytes
+	}
+	truncated := false
+	if maxBytes > 0 && size > maxBytes {
+		data = data[:maxBytes]
+		truncated = true
+	}
+	// SHA-256 covers the full file, not the truncated payload.
+	sum := sha256.Sum256(data)
+	return DownloadResponse{
+		Path:      req.Path,
+		Content:   base64.StdEncoding.EncodeToString(data),
+		Size:      size,
+		SHA256:    hex.EncodeToString(sum[:]),
+		Truncated: truncated,
+	}, nil
+}
+
+// checkWorkspaceQuota verifies that adding delta bytes keeps the workspace under max_workspace_bytes.
+func (m *Module) checkWorkspaceQuota(delta int64, replacing string) error {
+	if m.policy.FS.MaxWorkspaceBytes <= 0 {
+		return nil
+	}
+	var used int64
+	err := filepath.WalkDir(m.workspace, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			info, err := d.Info()
+			if err == nil {
+				used += info.Size()
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		// Quota cannot be verified; fail closed.
+		return fmt.Errorf("compute workspace usage: %w", err)
+	}
+	// If overwriting an existing file, its current size will be replaced.
+	if replacing != "" {
+		if target, err := sandbox.ResolveWorkspacePath(m.workspace, replacing); err == nil {
+			if info, err := os.Stat(target); err == nil && !info.IsDir() {
+				used -= info.Size()
+			}
+		}
+	}
+	if used+delta > m.policy.FS.MaxWorkspaceBytes {
+		return fmt.Errorf("upload exceeds max_workspace_bytes (%d)", m.policy.FS.MaxWorkspaceBytes)
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

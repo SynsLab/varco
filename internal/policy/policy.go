@@ -28,9 +28,10 @@ type ExecPolicy struct {
 }
 
 type FSPolicy struct {
-	AllowPaths   []string `yaml:"allow_paths"`
-	DenyPaths    []string `yaml:"deny_paths"`
-	MaxFileBytes int64    `yaml:"max_file_bytes"`
+	AllowPaths        []string `yaml:"allow_paths"`
+	DenyPaths         []string `yaml:"deny_paths"`
+	MaxFileBytes      int64    `yaml:"max_file_bytes"`
+	MaxWorkspaceBytes int64    `yaml:"max_workspace_bytes"`
 }
 
 type NetworkPolicy struct {
@@ -52,9 +53,10 @@ func Default() Policy {
 			MaxOutputBytes: 1024 * 1024, // 1 MiB
 		},
 		FS: FSPolicy{
-			AllowPaths:   []string{"."},
-			DenyPaths:    []string{".git/hooks", ".env"},
-			MaxFileBytes: 5 * 1024 * 1024, // 5 MiB
+			AllowPaths:        []string{"."},
+			DenyPaths:         []string{".git/hooks", ".env"},
+			MaxFileBytes:      5 * 1024 * 1024,   // 5 MiB
+			MaxWorkspaceBytes: 512 * 1024 * 1024, // 512 MiB
 		},
 		Network: NetworkPolicy{
 			Enabled:          true,
@@ -88,6 +90,7 @@ fs:
     - ".git/hooks"
     - ".env"
   max_file_bytes: 5242880
+  max_workspace_bytes: 536870912
 
 network:
   enabled: true
@@ -317,9 +320,14 @@ func parsePolicyYAML(raw string, p *Policy) {
 				}
 			}
 		case "fs":
-			if key == "max_file_bytes" {
+			switch key {
+			case "max_file_bytes":
 				if n, err := strconv.ParseInt(val, 10, 64); err == nil && n > 0 {
 					p.FS.MaxFileBytes = n
+				}
+			case "max_workspace_bytes":
+				if n, err := strconv.ParseInt(val, 10, 64); err == nil && n > 0 {
+					p.FS.MaxWorkspaceBytes = n
 				}
 			}
 		case "network":

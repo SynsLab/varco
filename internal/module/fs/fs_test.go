@@ -3,12 +3,16 @@ package fsmod_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/SynsLab/varco/internal/audit"
+	"github.com/SynsLab/varco/internal/module"
 	fsmod "github.com/SynsLab/varco/internal/module/fs"
 	"github.com/SynsLab/varco/internal/policy"
 )
@@ -94,10 +98,10 @@ func TestFSModuleHTTPAndMCP(t *testing.T) {
 		}
 	}
 
-	// 7. MCP tools (fs_write, fs_read, fs_list)
+	// 7. MCP tools (fs_write, fs_read, fs_list, fs_upload, fs_download)
 	tools := mod.MCPTools()
-	if len(tools) != 3 {
-		t.Fatalf("expected 3 MCP tools, got %d", len(tools))
+	if len(tools) != 5 {
+		t.Fatalf("expected 5 MCP tools, got %d", len(tools))
 	}
 	for _, tool := range tools {
 		if _, err := tool.Handler(context.Background(), json.RawMessage(`{bad`)); err == nil {
@@ -129,5 +133,135 @@ func TestFSModuleHTTPAndMCP(t *testing.T) {
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("expected 403 on %s for missing target, got %d", tc.ep, rec.Code)
 		}
+	}
+}
+
+func TestFSUploadDownload(t *testing.T) {
+	ws := t.TempDir()
+	pol := policy.Default()
+	pol.FS.MaxFileBytes = 64
+	pol.FS.MaxWorkspaceBytes = 128
+	aud := audit.NewLogger(t.TempDir())
+
+	mod := fsmod.New(ws, pol, aud)
+	mux := http.NewServeMux()
+	mod.RegisterRoutes(mux)
+
+	// 1. Upload binary content (contains NUL bytes)
+	content := append([]byte{0x00, 0x01, 0xff, 0xfe}, bytes.Repeat([]byte("B"), 20)...)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/fs/upload",
+		bytes.NewBufferString(`{"path":"data/blob.bin","content_b64":"`+base64.StdEncoding.EncodeToString(content)+`","create_dirs":true}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var upOut fsmod.UploadResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &upOut); err != nil {
+		t.Fatal(err)
+	}
+	if upOut.BytesWritten != int64(len(content)) {
+		t.Fatalf("expected %d bytes written, got %d", len(content), upOut.BytesWritten)
+	}
+	wantSum := sha256.Sum256(content)
+	if upOut.SHA256 != hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("unexpected sha256: %s", upOut.SHA256)
+	}
+
+	// 2. Download round-trip with sha256 integrity
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/download", bytes.NewBufferString(`{"path":"data/blob.bin"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("download failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var downOut fsmod.DownloadResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &downOut); err != nil {
+		t.Fatal(err)
+	}
+	got, err := base64.StdEncoding.DecodeString(downOut.Content)
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("round-trip mismatch: err=%v", err)
+	}
+	if downOut.SHA256 != upOut.SHA256 || downOut.Size != int64(len(content)) || downOut.Truncated {
+		t.Fatalf("unexpected download response: %+v", downOut)
+	}
+
+	// 3. Duplicate upload without overwrite -> 403
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/upload", bytes.NewBufferString(`{"path":"data/blob.bin","content_b64":"AAAA"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for duplicate upload, got %d", rec.Code)
+	}
+
+	// 4. Quota exceeded -> 403 (workspace already holds 24 bytes, quota 128)
+	big := bytes.Repeat([]byte("z"), 120)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/upload", bytes.NewBufferString(`{"path":"data/big.bin","content_b64":"`+base64.StdEncoding.EncodeToString(big)+`"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for quota-exceeding upload, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Denied path (.env) -> 403
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/upload", bytes.NewBufferString(`{"path":".env","content_b64":"AAAA"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for denied upload path, got %d", rec.Code)
+	}
+
+	// 6. Invalid base64 -> 403 via uploadFile error
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/upload", bytes.NewBufferString(`{"path":"x.bin","content_b64":"!!not-base64!!"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for invalid base64, got %d", rec.Code)
+	}
+
+	// 7. Download with truncation
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/fs/download", bytes.NewBufferString(`{"path":"data/blob.bin","max_bytes":4}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("truncated download failed: %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &downOut); err != nil {
+		t.Fatal(err)
+	}
+	if !downOut.Truncated || downOut.Size != int64(len(content)) {
+		t.Fatalf("expected truncated download of full size, got %+v", downOut)
+	}
+
+	// 8. MCP tools fs_upload / fs_download
+	tools := mod.MCPTools()
+	var uploadTool, downloadTool *module.MCPTool
+	names := make([]string, 0, len(tools))
+	for i := range tools {
+		names = append(names, tools[i].Name)
+		if tools[i].Name == "fs_upload" {
+			uploadTool = &tools[i]
+		}
+		if tools[i].Name == "fs_download" {
+			downloadTool = &tools[i]
+		}
+	}
+	if uploadTool == nil || downloadTool == nil {
+		t.Fatalf("expected fs_upload and fs_download MCP tools, got %v", names)
+	}
+	mcpUp, err := uploadTool.Handler(context.Background(), json.RawMessage(`{"path":"mcp.bin","content_b64":"`+base64.StdEncoding.EncodeToString([]byte("mcp"))+`"}`))
+	if err != nil {
+		t.Fatalf("MCP fs_upload: %v", err)
+	}
+	if up, ok := mcpUp.(fsmod.UploadResponse); !ok || up.BytesWritten != 3 {
+		t.Fatalf("unexpected MCP upload result: %#v", mcpUp)
+	}
+	mcpDown, err := downloadTool.Handler(context.Background(), json.RawMessage(`{"path":"mcp.bin"}`))
+	if err != nil {
+		t.Fatalf("MCP fs_download: %v", err)
+	}
+	if down, ok := mcpDown.(fsmod.DownloadResponse); !ok || down.Size != 3 {
+		t.Fatalf("unexpected MCP download result: %#v", mcpDown)
 	}
 }

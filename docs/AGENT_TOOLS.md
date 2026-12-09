@@ -99,6 +99,8 @@ For NAT'd VMs use `relay` mode (outbound WebSocket to `varco-relay`, zero inboun
 | `fs_read` | `POST /v1/fs/read` | Read a file (with `max_bytes` truncation) |
 | `fs_write` | `POST /v1/fs/write` | Write a file (optional `create_dirs`) |
 | `fs_list` | `POST /v1/fs/list` | List a directory |
+| `fs_upload` | `POST /v1/fs/upload` | Upload a binary-safe file (base64) into the workspace, with SHA-256 integrity |
+| `fs_download` | `POST /v1/fs/download` | Download a workspace file as base64 with SHA-256 integrity |
 | `net_fetch` | `POST /v1/net/fetch` | Policy-controlled outbound HTTP(S) request (download, scrape, API call) |
 
 All paths are **workspace-relative**. `../` traversal and symlink escapes are blocked server-side by `sandbox.ResolveWorkspacePath`.

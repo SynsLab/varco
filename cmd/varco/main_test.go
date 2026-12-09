@@ -48,7 +48,7 @@ func TestCLIInitStatusRotateAndBuildRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildRuntime: %v", err)
 	}
-	if cfg.Workspace != wsDir || !ks.Exists() || len(reg.AllMCPTools()) != 5 {
+	if cfg.Workspace != wsDir || !ks.Exists() || len(reg.AllMCPTools()) != 7 {
 		t.Fatalf("unexpected buildRuntime output: cfg=%+v keyExists=%t tools=%d", cfg, ks.Exists(), len(reg.AllMCPTools()))
 	}
 
