@@ -166,7 +166,8 @@ connections:
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
-| `type` | required | `http` or `postgres`. |
+| `type` | required | `http`, `postgres` or `sql_command`. |
+| `max_concurrent` | `4` | Simultaneous calls on this connection. Extra calls wait up to 30 s, then get HTTP 429. Protects the client database/API from a burst of agent calls. |
 | `description` | — | Free text shown by `conn_list`. |
 | `secret` | — | Key in `secrets_file` holding the password/token. Required except for `auth: none`. |
 
@@ -197,6 +198,30 @@ Behavior: redirects are never followed (a redirect could carry the credential to
 | `statement_timeout_sec` | `30` | Server-side statement timeout, also bounds the call. |
 
 Behavior: every call uses a fresh session (no state shared between calls) opened with `default_transaction_read_only=on`, runs one statement inside a read-only transaction, and rolls it back. Parameters are bound, never interpolated. Do not rely on this alone: use a dedicated role with `SELECT` on the needed tables/views only.
+
+**`type: sql_command`** (any database, via an operator-written connector)
+
+```yaml
+connections:
+  legacy:
+    type: sql_command
+    command: /opt/varco/venv/bin/python        # absolute path, outside the workspace
+    args: [/opt/varco/connectors/sql_dbapi.py, --driver, oracledb, --connect-env, DB_CONNECT]
+    secrets: [DB_CONNECT]                      # the only secrets the connector receives
+    max_rows: 10000
+    statement_timeout_sec: 30
+```
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `command` | required | Absolute path of an executable. Refused at startup if it is inside the workspace (the agent could rewrite it), a symlink into it, not executable, or if an absolute-path argument is inside the workspace. |
+| `args` | — | Arguments. |
+| `secrets` | — | Keys of `secrets_file` passed to the connector as environment variables. Nothing else from the daemon's environment is passed (only `PATH`, `HOME`/`TMPDIR` = a per-call scratch directory deleted afterwards, `LANG`, `VARCO_CONNECTION`). |
+| `max_rows`, `statement_timeout_sec` | `10000`, `30` | Sent to the connector; `max_rows` is also enforced by varco, which kills the process when exceeded. |
+
+Connector protocol v1: varco writes one JSON line on stdin, `{"protocol":1,"query":..,"params":[..],"max_rows":N,"statement_timeout_sec":N}`, and reads JSON lines on stdout: `{"columns":[..]}`, then `{"row":[..]}` per row (bytes as `{"$b64":"..."}`), then `{"done":true}`; or `{"error":"..","kind":"query"|"connect"}`. A missing `done`, a malformed line or a row of the wrong width is an error (HTTP 502), never a partial result. The process is killed on timeout, client cancellation or row cap; stdout is bounded; stderr's last 4 KiB is kept for diagnostics (redacted). The reference implementation `connectors/sql_dbapi.py` supports PostgreSQL, MySQL/MariaDB, SQL Server, Oracle and SQLite through their Python DB-API drivers (install the driver in the operator's own venv); it rejects multi-statement input and sets read-only/timeouts where the engine allows it. SQL Server has no per-session read-only mode: rely on account permissions.
+
+**Large results.** Inline results are capped at 128 KiB. A bigger result is *not* truncated: it is written to `results/<connection>-<UTC timestamp>-<random>.csv` in the workspace and the response carries `spilled: true`, `saved_path`, `bytes`, `sha256`, `row_count` and up to 20 preview rows. If the policy forbids writing there the result is truncated explicitly (`truncated: true`). Files are written atomically via `<workspace>/.varco-tmp/` (cleaned at startup) and the workspace quota (`fs.max_stream_bytes`) is re-checked when publishing; over the limit the call fails with 413 and leaves nothing behind. Use `save_path` with `format: csv|jsonl|blob` to choose the destination yourself.
 
 **Build option.** The PostgreSQL driver is the only third-party dependency of varco. A binary built with `go build -tags nosql ./cmd/varco` contains no database driver (HTTP connections still work; `conn_sql` returns an error).
 

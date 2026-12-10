@@ -150,6 +150,11 @@ func (m *Module) callHTTP(ctx context.Context, req HTTPRequest) (HTTPResponse, e
 	if err != nil {
 		return HTTPResponse{}, err
 	}
+	release, err := m.acquire(ctx, c.Name)
+	if err != nil {
+		return HTTPResponse{}, err
+	}
+	defer release()
 
 	u, err := url.Parse(c.URL)
 	if err != nil {

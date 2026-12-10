@@ -144,7 +144,7 @@ Named gateways to protected systems. The operator declares them in `varco.yaml` 
 ```
 - One statement per call, executed in a **read-only transaction** on a fresh session, with a server-side statement timeout (`statement_timeout_sec`, default 30) and a row cap (`max_rows`, default 10000; a request may lower it, never raise it). Parameters are bound (`$1`, `$2`, …); only JSON scalars are accepted.
 - `format`: without `save_path` → `json` (default, rows in `rows`) or `csv` (text in `csv`); inline output is capped at 128 KiB (`truncated: true` when cut). With `save_path` → `csv` (default), `jsonl`, or `blob` (one row, one `bytea`/text column written as raw bytes).
-- Response: `{"connection","columns","rows"|"csv","row_count","truncated","saved_path","bytes","sha256","duration_ms"}`. Saved results are not also returned inline.
+- Response: `{"connection","columns","rows"|"csv","row_count","truncated","saved_path","bytes","sha256","duration_ms"}`. Saved results are not also returned inline. When an inline result exceeds 128 KiB it is automatically written to `results/<connection>-<ts>-<rand>.csv` and the response adds `"spilled": true` with `saved_path`, `bytes`, `sha256` and up to 20 preview `rows` (if the policy forbids that location the result is instead truncated with `truncated: true`). Errors: `413` result over `fs.max_stream_bytes`, `429` per-connection `max_concurrent` exceeded, `502` upstream/connector failure, `503` secret missing.
 - Safety does not depend on parsing the SQL: the account should be a least-privilege read-only role, and the transaction is read-only as a second barrier.
 
 ### `POST /v1/net/fetch`

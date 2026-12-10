@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SynsLab/varco/internal/audit"
@@ -47,6 +48,35 @@ type Module struct {
 	conns     map[string]config.Connection
 	order     []string
 	opener    sqlOpener // overridable in tests
+
+	sems     map[string]chan struct{} // per-connection concurrency limit
+	commitMu sync.Mutex               // serializes the final quota check + publish of saved files
+}
+
+// tmpDirName holds in-flight downloads/exports inside the workspace (same filesystem, so the
+// final rename is atomic). It is emptied at startup: nothing is in flight in a fresh process.
+const tmpDirName = ".varco-tmp"
+
+const defaultMaxConcurrent = 4
+
+// acquire takes a concurrency slot for the connection, waiting a bounded time.
+func (m *Module) acquire(ctx context.Context, name string) (func(), error) {
+	sem := m.sems[name]
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	default:
+	}
+	t := time.NewTimer(30 * time.Second)
+	defer t.Stop()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-t.C:
+		return nil, fail(http.StatusTooManyRequests, "too many concurrent calls on connection %q (limit %d); retry shortly", name, cap(sem))
+	case <-ctx.Done():
+		return nil, fail(http.StatusServiceUnavailable, "request cancelled while waiting for connection %q", name)
+	}
 }
 
 // New validates the connections and checks, fail-closed, that every referenced secret exists.
@@ -58,17 +88,35 @@ func New(opts Options) (*Module, error) {
 		secrets:   opts.Secrets,
 		conns:     map[string]config.Connection{},
 		opener:    defaultSQLOpener,
+		sems:      map[string]chan struct{}{},
+	}
+	if opts.Workspace != "" {
+		_ = os.RemoveAll(filepath.Join(opts.Workspace, tmpDirName))
 	}
 	for _, c := range opts.Connections {
 		if err := c.Validate(); err != nil {
 			return nil, err
 		}
+		needed := append([]string{}, c.Secrets...)
 		if c.Secret != "" {
-			if v, ok := opts.Secrets.Get(c.Secret); !ok || v == "" {
-				return nil, fmt.Errorf("connection %q: secret %q not found in secrets_file", c.Name, c.Secret)
+			needed = append(needed, c.Secret)
+		}
+		for _, key := range needed {
+			if v, ok := opts.Secrets.Get(key); !ok || v == "" {
+				return nil, fmt.Errorf("connection %q: secret %q not found in secrets_file", c.Name, key)
+			}
+		}
+		if c.Type == "sql_command" {
+			if err := m.checkConnector(c); err != nil {
+				return nil, err
 			}
 		}
 		m.conns[c.Name] = c
+		limit := c.MaxConcurrent
+		if limit <= 0 {
+			limit = defaultMaxConcurrent
+		}
+		m.sems[c.Name] = make(chan struct{}, limit)
 		m.order = append(m.order, c.Name)
 	}
 	sort.Strings(m.order)
@@ -133,7 +181,11 @@ func redactor(c config.Connection, secret string) func(string) string {
 	if secret == "" {
 		return func(s string) string { return s }
 	}
-	vals := map[string]string{"CONNECTION_SECRET": secret}
+	return redactValues(map[string]string{"CONNECTION_SECRET": secret})
+}
+
+// redactValues masks every given secret value in text returned to the agent.
+func redactValues(vals map[string]string) func(string) string {
 	return func(s string) string { return secrets.Redact(s, vals) }
 }
 
@@ -164,6 +216,9 @@ func (m *Module) list() listResponse {
 			info.AllowPaths = c.AllowPaths
 		case "postgres":
 			info.Target = fmt.Sprintf("%s/%s as %s", c.Host, c.Database, c.User)
+			info.MaxRows = effectiveMaxRows(c)
+		case "sql_command":
+			info.Target = "sql connector"
 			info.MaxRows = effectiveMaxRows(c)
 		}
 		out.Connections = append(out.Connections, info)
@@ -318,14 +373,16 @@ func (m *Module) saveLimit() int64 {
 
 // savedFile is an atomic, size- and quota-limited writer for a workspace file.
 type savedFile struct {
-	f      *os.File
-	tmp    string
-	dst    string
-	rel    string
-	h      hash.Hash
-	n      int64
-	limit  int64
-	closed bool
+	m         *Module
+	overwrite bool
+	f         *os.File
+	tmp       string
+	dst       string
+	rel       string
+	h         hash.Hash
+	n         int64
+	limit     int64
+	closed    bool
 }
 
 func (m *Module) openSave(rel string, overwrite bool, limit int64) (*savedFile, error) {
@@ -362,11 +419,15 @@ func (m *Module) openSave(rel string, overwrite bool, limit int64) (*savedFile, 
 	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 		return nil, fail(http.StatusInternalServerError, "create parent dirs: %v", err)
 	}
-	f, err := os.CreateTemp(filepath.Dir(dst), ".varco-conn-*")
+	tmpDir := filepath.Join(m.workspace, tmpDirName)
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		return nil, fail(http.StatusInternalServerError, "create temp dir: %v", err)
+	}
+	f, err := os.CreateTemp(tmpDir, "conn-*")
 	if err != nil {
 		return nil, fail(http.StatusInternalServerError, "create temp file: %v", err)
 	}
-	return &savedFile{f: f, tmp: f.Name(), dst: dst, rel: rel, h: sha256.New(), limit: limit}, nil
+	return &savedFile{m: m, f: f, tmp: f.Name(), dst: dst, rel: rel, h: sha256.New(), limit: limit, overwrite: overwrite}, nil
 }
 
 var errTooLarge = errors.New("output exceeds the size limit")
@@ -381,22 +442,50 @@ func (s *savedFile) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// Commit publishes the file and returns its size and SHA-256.
+// Commit publishes the file and returns its size and SHA-256. The workspace quota is checked
+// again here, under a lock, because concurrent exports each saw the same free space when they
+// started: the file is only published if the workspace (which already contains every in-flight
+// temporary file) still fits in max_workspace_bytes, and never replaces an existing file
+// unless overwrite was requested.
 func (s *savedFile) Commit() (int64, string, error) {
 	s.closed = true
+	abort := func(err error) (int64, string, error) { _ = os.Remove(s.tmp); return 0, "", err }
 	if err := s.f.Close(); err != nil {
-		_ = os.Remove(s.tmp)
-		return 0, "", err
+		return abort(err)
 	}
 	if err := os.Chmod(s.tmp, 0o600); err != nil {
-		_ = os.Remove(s.tmp)
-		return 0, "", err
+		return abort(err)
+	}
+	s.m.commitMu.Lock()
+	defer s.m.commitMu.Unlock()
+	if max := s.m.policy.FS.MaxWorkspaceBytes; max > 0 {
+		used, err := sandbox.WorkspaceUsage(s.m.workspace)
+		if err != nil {
+			return abort(err)
+		}
+		if replaced := existingSize(s.dst); s.overwrite && replaced > 0 {
+			used -= replaced
+		}
+		if used > max {
+			return abort(&apiError{Status: http.StatusRequestEntityTooLarge, Msg: fmt.Sprintf("workspace would exceed max_workspace_bytes (%d); nothing was saved", max)})
+		}
+	}
+	if !s.overwrite {
+		if _, err := os.Lstat(s.dst); err == nil {
+			return abort(&apiError{Status: http.StatusForbidden, Msg: fmt.Sprintf("file %q already exists (set overwrite: true)", s.rel)})
+		}
 	}
 	if err := os.Rename(s.tmp, s.dst); err != nil {
-		_ = os.Remove(s.tmp)
-		return 0, "", err
+		return abort(err)
 	}
 	return s.n, hex.EncodeToString(s.h.Sum(nil)), nil
+}
+
+func existingSize(path string) int64 {
+	if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {
+		return st.Size()
+	}
+	return 0
 }
 
 // Abort discards the partial file.

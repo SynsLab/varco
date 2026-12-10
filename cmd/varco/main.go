@@ -291,6 +291,7 @@ func buildRuntime(cfgPath string) (config.Config, *module.Registry, *auth.KeySto
 		if c.Secret != "" {
 			connSecrets = append(connSecrets, c.Secret)
 		}
+		connSecrets = append(connSecrets, c.Secrets...)
 	}
 
 	aud := audit.NewLogger(cfg.StateDir)

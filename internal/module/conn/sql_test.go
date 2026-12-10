@@ -115,20 +115,21 @@ func TestSQLRowCaps(t *testing.T) {
 		t.Fatalf("exact cap: %+v", res)
 	}
 
-	// Inline output is also bounded in bytes.
+	// A result that outgrows the inline cap is spilled to a file, never silently cut.
 	big := &fakeState{cols: []string{"s"}}
 	for i := 0; i < 50; i++ {
 		big.rows = append(big.rows, []driver.Value{strings.Repeat("y", 10000)})
 	}
 	f3 := newSQLFixture(t, big, nil, nil)
 	res, _ = f3.m.callSQL(context.Background(), SQLRequest{Connection: "erp", Query: "select"})
-	if !res.Truncated || res.RowCount >= 50 || res.RowCount == 0 {
-		t.Fatalf("inline byte cap: rows=%d truncated=%v", res.RowCount, res.Truncated)
+	if !res.Spilled || res.Truncated || res.RowCount != 50 || len(res.Rows) == 0 || len(res.Rows) > previewRows || !strings.HasPrefix(res.SavedPath, "results/erp-") {
+		t.Fatalf("spill: spilled=%v truncated=%v rows=%d preview=%d path=%q", res.Spilled, res.Truncated, res.RowCount, len(res.Rows), res.SavedPath)
 	}
-	res, _ = f3.m.callSQL(context.Background(), SQLRequest{Connection: "erp", Query: "select", Format: "csv"})
-	if !res.Truncated || len(res.CSV) > inlineSQLBytes {
-		t.Fatalf("inline csv byte cap: len=%d truncated=%v", len(res.CSV), res.Truncated)
+	saved := readFile(t, filepath.Join(f3.ws, res.SavedPath))
+	if int64(len(saved)) != res.Bytes || strings.Count(string(saved), "\n") != 51 {
+		t.Fatalf("spill file: %d bytes, %d lines", len(saved), strings.Count(string(saved), "\n"))
 	}
+	noTempFiles(t, f3.ws)
 }
 
 func TestSQLInlineCSV(t *testing.T) {

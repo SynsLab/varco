@@ -204,7 +204,7 @@ func TestHTTPSaveToWorkspace(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(f.ws, "out", "err.bin")); err == nil {
 		t.Fatal("error body must not be saved")
 	}
-	noTempFiles(t, filepath.Join(f.ws, "out"))
+	noTempFiles(t, f.ws)
 }
 
 func TestHTTPSaveLimits(t *testing.T) {

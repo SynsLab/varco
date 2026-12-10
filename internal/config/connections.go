@@ -14,7 +14,7 @@ import (
 // daemon-only secrets_file, and agents only ever see the connection name.
 type Connection struct {
 	Name        string `yaml:"-" json:"name"`
-	Type        string `yaml:"type" json:"type"` // "http" | "postgres"
+	Type        string `yaml:"type" json:"type"` // "http" | "postgres" | "sql_command"
 	Description string `yaml:"description" json:"description,omitempty"`
 	// Secret is the key (in secrets_file) holding the password/token. Required unless auth is "none".
 	Secret string `yaml:"secret" json:"-"`
@@ -31,6 +31,18 @@ type Connection struct {
 	CAFile            string   `yaml:"ca_file" json:"-"`
 	TimeoutSec        int      `yaml:"timeout_sec" json:"-"`
 
+	// MaxConcurrent caps simultaneous calls on this connection (default 4) so an agent cannot
+	// flood the remote system or the host.
+	MaxConcurrent int `yaml:"max_concurrent" json:"-"`
+
+	// --- type: sql_command ---
+	// Command is an operator-installed connector (any language: it speaks the JSON-lines
+	// protocol described in docs/CONFIGURATION.md) that talks to the database with the secrets
+	// listed in Secrets, which are exported to that process only.
+	Command string   `yaml:"command" json:"-"`
+	Args    []string `yaml:"args" json:"-"`
+	Secrets []string `yaml:"secrets" json:"-"`
+
 	// --- type: postgres ---
 	Host                string `yaml:"host" json:"host,omitempty"`
 	Port                int    `yaml:"port" json:"port,omitempty"`
@@ -41,6 +53,8 @@ type Connection struct {
 	StatementTimeoutSec int    `yaml:"statement_timeout_sec" json:"-"`
 }
 
+var secretKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 var connNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
 // Validate checks one connection definition (it does not check that the secret exists).
@@ -48,13 +62,18 @@ func (c Connection) Validate() error {
 	if !connNameRe.MatchString(c.Name) {
 		return fmt.Errorf("connection %q: invalid name (letters, digits, '_' and '-')", c.Name)
 	}
+	if err := c.validateCommon(); err != nil {
+		return err
+	}
 	switch c.Type {
 	case "http":
 		return c.validateHTTP()
 	case "postgres":
 		return c.validatePostgres()
+	case "sql_command":
+		return c.validateSQLCommand()
 	default:
-		return fmt.Errorf("connection %q: invalid type %q (expected http or postgres)", c.Name, c.Type)
+		return fmt.Errorf("connection %q: invalid type %q (expected http, postgres or sql_command)", c.Name, c.Type)
 	}
 }
 
@@ -105,6 +124,25 @@ func (c Connection) validateHTTP() error {
 	for _, p := range c.AllowPaths {
 		if !strings.HasPrefix(p, "/") {
 			return fmt.Errorf("connection %q: allow_paths entries must start with '/': %q", c.Name, p)
+		}
+	}
+	return nil
+}
+
+func (c Connection) validateCommon() error {
+	if c.MaxConcurrent < 0 || c.MaxConcurrent > 256 {
+		return fmt.Errorf("connection %q: max_concurrent must be between 1 and 256", c.Name)
+	}
+	return nil
+}
+
+func (c Connection) validateSQLCommand() error {
+	if !strings.HasPrefix(c.Command, "/") {
+		return fmt.Errorf("connection %q: sql_command requires command as an absolute path (no PATH lookup)", c.Name)
+	}
+	for _, k := range c.Secrets {
+		if !secretKeyRe.MatchString(k) {
+			return fmt.Errorf("connection %q: invalid secret name %q", c.Name, k)
 		}
 	}
 	return nil
@@ -210,6 +248,12 @@ func (c *Connection) set(key, val string) {
 		c.Description = val
 	case "secret":
 		c.Secret = val
+	case "secrets":
+		c.Secrets = parseInlineList(val)
+	case "command":
+		c.Command = val
+	case "args":
+		c.Args = parseInlineList(val)
 	case "url":
 		c.URL = val
 	case "auth":
@@ -226,6 +270,8 @@ func (c *Connection) set(key, val string) {
 		c.CAFile = val
 	case "timeout_sec":
 		c.TimeoutSec = atoi()
+	case "max_concurrent":
+		c.MaxConcurrent = atoi()
 	case "host":
 		c.Host = val
 	case "port":

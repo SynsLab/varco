@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -120,8 +121,17 @@ type fakeState struct {
 	queries   []string
 	args      [][]driver.NamedValue
 	opened    int
+	closed    int
 	password  string
 	timeout   time.Duration
+
+	// generator mode: produce n rows lazily (large results without large fixtures)
+	n        int
+	gen      func(i int) []driver.Value
+	rowDelay time.Duration
+	failAt   int // return an error after this many generated rows (0 = never)
+	inflight int
+	maxSeen  int
 }
 
 type fakeConnector struct{ st *fakeState }
@@ -136,7 +146,12 @@ func (fakeDriver) Open(string) (driver.Conn, error) { return nil, io.EOF }
 type fakeConn struct{ st *fakeState }
 
 func (c *fakeConn) Prepare(string) (driver.Stmt, error) { return nil, io.EOF }
-func (c *fakeConn) Close() error                        { return nil }
+func (c *fakeConn) Close() error {
+	c.st.mu.Lock()
+	c.st.closed++
+	c.st.mu.Unlock()
+	return nil
+}
 func (c *fakeConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
@@ -160,7 +175,11 @@ func (c *fakeConn) QueryContext(_ context.Context, q string, a []driver.NamedVal
 	if c.st.queryErr != nil {
 		return nil, c.st.queryErr
 	}
-	return &fakeRows{cols: c.st.cols, rows: c.st.rows}, nil
+	c.st.inflight++
+	if c.st.inflight > c.st.maxSeen {
+		c.st.maxSeen = c.st.inflight
+	}
+	return &fakeRows{st: c.st, cols: c.st.cols, rows: c.st.rows}, nil
 }
 
 type fakeTx struct{ st *fakeState }
@@ -169,14 +188,38 @@ func (t *fakeTx) Commit() error   { t.st.mu.Lock(); t.st.commits++; t.st.mu.Unlo
 func (t *fakeTx) Rollback() error { t.st.mu.Lock(); t.st.rollbacks++; t.st.mu.Unlock(); return nil }
 
 type fakeRows struct {
+	st   *fakeState
 	cols []string
 	rows [][]driver.Value
 	i    int
+	done bool
 }
 
 func (r *fakeRows) Columns() []string { return r.cols }
-func (r *fakeRows) Close() error      { return nil }
+func (r *fakeRows) Close() error {
+	if !r.done {
+		r.done = true
+		r.st.mu.Lock()
+		r.st.inflight--
+		r.st.mu.Unlock()
+	}
+	return nil
+}
 func (r *fakeRows) Next(dest []driver.Value) error {
+	if r.st.gen != nil {
+		if r.i >= r.st.n {
+			return io.EOF
+		}
+		if r.st.failAt > 0 && r.i >= r.st.failAt {
+			return errors.New("connection reset by peer")
+		}
+		if r.st.rowDelay > 0 {
+			time.Sleep(r.st.rowDelay)
+		}
+		copy(dest, r.st.gen(r.i))
+		r.i++
+		return nil
+	}
 	if r.i >= len(r.rows) {
 		return io.EOF
 	}
@@ -221,13 +264,12 @@ func mustJSON(t *testing.T, v any) string {
 	return string(b)
 }
 
+// noTempFiles fails if any in-flight temporary file is left in the workspace.
 func noTempFiles(t *testing.T, ws string) {
 	t.Helper()
-	entries, _ := os.ReadDir(ws)
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".varco-conn-") {
-			t.Fatalf("leftover temp file %s", e.Name())
-		}
+	entries, _ := os.ReadDir(filepath.Join(ws, tmpDirName))
+	if len(entries) != 0 {
+		t.Fatalf("leftover temp files in %s: %v", tmpDirName, entries)
 	}
 }
 

@@ -116,7 +116,7 @@ The credentials never reach the agent. The operator declares **connections** (se
 1. **Operator, once:** put the network path in place on the VM (VPN, firewall rules limited to the DB and API hosts), create a least-privilege account (read-only role on the needed tables/views, scoped API token), write the credentials to `secrets_file`, declare the connections in `varco.yaml`, and run varco with `sandbox.driver: bwrap` (see *Security model* below).
 2. **Agent** (no code to write, nothing to install):
    - `conn_list` → discover the connections.
-   - `conn_sql {connection: "erp", query: "SELECT id, name FROM docs WHERE dossier = $1", params: ["A-123"]}` → rows.
+   - `conn_sql {connection: "erp", query: "SELECT id, name FROM docs WHERE dossier = $1", params: ["A-123"]}` → rows. A result over 128 KiB is saved automatically as `results/<connection>-….csv` (`spilled: true`, preview rows, `sha256`): read it with `fs_read`/`/v1/fs/raw` or process it with `exec` — never ask for it inline.
    - `conn_sql {..., query: "SELECT content FROM docs WHERE id = $1", params: [7], format: "blob", save_path: "out/doc7.pdf"}` → the binary lands in the workspace; the response carries only `bytes` + `sha256`.
    - `conn_http {connection: "dms", path: "/nodes/<id>/content", save_path: "out/<id>.pdf"}` → file downloaded by varco with the token it holds.
 3. **Connector/backend (not the LLM):** stream the files with `GET /v1/fs/raw?path=...` (no base64, resumable, up to `fs.max_stream_bytes`) and verify the SHA-256 returned by the previous call.
