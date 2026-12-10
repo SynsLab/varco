@@ -208,6 +208,10 @@ varco/
 
 ---
 
+## Install & update
+
+One-liners for VM and Docker (install, `varco update --restart`, `docker compose pull && docker compose up -d`, SQL drivers): see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
 ## CLI Commands
 
 | Command | Description |
@@ -217,6 +221,8 @@ varco/
 | `varco rotate-key` | Revoke the current API key and issue a new one |
 | `varco status` | Show daemon configuration, active mode, and workspace health |
 | `varco mcp` | Run as a stdio MCP server exposing `exec` and `fs` tools |
+| `varco update` | Install the latest release (checksum-verified); `--check`, `--version`, `--restart` |
+| `varco version` | Print the version |
 
 ---
 

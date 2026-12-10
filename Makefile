@@ -1,4 +1,4 @@
-.PHONY: build test test-cover test-race fmt vet clean docker-build e2e-postgres e2e-bwrap
+.PHONY: build test test-cover test-race fmt vet clean docker-build docker-full upgrade-docker e2e-postgres e2e-bwrap
 
 BIN_DIR ?= bin
 GO ?= go
@@ -37,3 +37,13 @@ e2e-postgres:
 
 e2e-bwrap:
 	./scripts/e2e-bwrap-docker.sh
+
+# Image with Python + common SQL drivers (sql_command connectors).
+docker-full:
+	docker build -f deploy/docker/Dockerfile \
+	  --build-arg EXTRA_APK="python3 py3-pip curl git" \
+	  --build-arg PIP_PACKAGES="psycopg[binary] pymysql pymssql oracledb" -t varco:full .
+
+# Pull the published image and recreate the container (config/state volumes are kept).
+upgrade-docker:
+	cd deploy/docker && docker compose pull && docker compose up -d

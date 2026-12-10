@@ -9,6 +9,10 @@ VERSION="${VARCO_VERSION:-latest}"
 MODE="${VARCO_MODE:-expose}"
 LISTEN="${VARCO_LISTEN:-0.0.0.0:8443}"
 WORKSPACE="${VARCO_WORKSPACE:-/var/lib/varco/workspace}"
+# Optional: pip packages (SQL drivers) installed in /opt/varco/venv for sql_command connectors,
+# e.g. VARCO_DB_DRIVERS="psycopg[binary] pymssql oracledb".
+DB_DRIVERS="${VARCO_DB_DRIVERS:-}"
+CONNECTORS_DIR="${VARCO_CONNECTORS_DIR:-/opt/varco/connectors}"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Error: install.sh must be run as root (use sudo)." >&2
@@ -83,6 +87,31 @@ fi
 
 install -m 0755 "$TMP/$FILE" /usr/local/bin/varco
 
+# Reference SQL connector (read-only, root-owned: the agent must not be able to modify it).
+# Best effort: older releases do not ship it.
+mkdir -p "$CONNECTORS_DIR"
+CONN_OK=""
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL "${BASE}/sql_dbapi.py" -o "$TMP/sql_dbapi.py" 2>/dev/null && CONN_OK=1
+elif command -v wget >/dev/null 2>&1; then
+  wget -qO "$TMP/sql_dbapi.py" "${BASE}/sql_dbapi.py" 2>/dev/null && CONN_OK=1
+fi
+if [ -n "$CONN_OK" ]; then
+  install -m 0644 -o root -g root "$TMP/sql_dbapi.py" "$CONNECTORS_DIR/sql_dbapi.py"
+  echo "[varco] SQL connector installed in $CONNECTORS_DIR/sql_dbapi.py"
+fi
+
+if [ -n "$DB_DRIVERS" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "Error: python3 is required for VARCO_DB_DRIVERS." >&2
+    exit 1
+  fi
+  python3 -m venv /opt/varco/venv
+  # shellcheck disable=SC2086
+  /opt/varco/venv/bin/pip install --quiet --upgrade $DB_DRIVERS
+  echo "[varco] SQL drivers installed in /opt/varco/venv ($DB_DRIVERS)"
+fi
+
 chown -R varco:varco /etc/varco /var/lib/varco "$WORKSPACE"
 
 if [ ! -f /var/lib/varco/auth.sha256 ]; then
@@ -114,6 +143,8 @@ ReadOnlyPaths=/etc/varco
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now varco
-  echo "[varco] Service started via systemd."
+  systemctl enable varco
+  # restart (not just start) so an upgrade runs the new binary; the config and API key are kept.
+  systemctl restart varco
+  echo "[varco] Service (re)started via systemd."
 fi
