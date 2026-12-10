@@ -106,7 +106,7 @@ func python3(t *testing.T) string {
 func writeFakeConnector(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "connector.py")
-	if err := os.WriteFile(path, []byte(fakeConnectorPy), 0o700); err != nil {
+	if err := os.WriteFile(path, []byte(fakeConnectorPy), 0o700); err != nil { //nolint:gosec // test connector must be executable
 		t.Fatal(err)
 	}
 	return path

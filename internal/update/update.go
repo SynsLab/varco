@@ -146,7 +146,7 @@ func Run(ctx context.Context, o Options) (Result, error) {
 		cleanup()
 		return Result{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		cleanup()
 		return Result{}, fmt.Errorf("download %s: HTTP %d", base+"/"+asset, resp.StatusCode)
@@ -186,7 +186,7 @@ func fetchSmall(ctx context.Context, c *http.Client, u string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, u)
 	}

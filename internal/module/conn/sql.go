@@ -400,8 +400,6 @@ type bufferedSink struct {
 	size    int
 	spill   *savedFile
 	spillCS *csvSink
-	spilled int // rows written to the spill file
-	failed  bool
 }
 
 func (s *bufferedSink) Row(row []any) error {

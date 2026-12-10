@@ -89,10 +89,10 @@ func TestRotateFailurePaths(t *testing.T) {
 
 	// Rotate onto a read-only directory fails at write or commit.
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o500); err != nil {
+	if err := os.Chmod(dir, 0o500); err != nil { //nolint:gosec // read-only dir needs the x bit
 		t.Fatal(err)
 	}
-	defer func() { _ = os.Chmod(dir, 0o750) }()
+	defer func() { _ = os.Chmod(dir, 0o750) }() //nolint:gosec // restore so TempDir cleanup works
 	ksRO := auth.NewKeyStore(dir)
 	if _, err := ksRO.Rotate(); err == nil {
 		t.Fatal("expected Rotate to fail on read-only state dir")

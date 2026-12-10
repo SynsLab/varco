@@ -344,7 +344,7 @@ func TestConcurrentConnectorCallsDoNotInterfere(t *testing.T) {
 			n := 5 + i%7
 			res, err := sqlCall(f, fmt.Sprintf("rows:%d:%d", n, 20+i), nil)
 			if err != nil {
-				errs <- fmt.Errorf("caller %d: %v", i, err)
+				errs <- fmt.Errorf("caller %d: %w", i, err)
 				return
 			}
 			if res.RowCount != n || len(res.Rows) != n || res.Rows[n-1][1] != strings.Repeat("x", 20+i) {
@@ -422,10 +422,10 @@ func TestConnectorMustNotBeAgentWritable(t *testing.T) {
 	ws := filepath.Join(dir, "ws")
 	_ = os.MkdirAll(filepath.Join(ws, "tools"), 0o750)
 	inside := filepath.Join(ws, "tools", "evil.py")
-	_ = os.WriteFile(inside, []byte("#!/bin/sh\n"), 0o700)
+	_ = os.WriteFile(inside, []byte("#!/bin/sh\n"), 0o700) //nolint:gosec // test connector must be executable
 	outsideDir := t.TempDir()
 	ok := filepath.Join(outsideDir, "ok.py")
-	_ = os.WriteFile(ok, []byte("#!/bin/sh\n"), 0o700)
+	_ = os.WriteFile(ok, []byte("#!/bin/sh\n"), 0o700) //nolint:gosec // test connector must be executable
 	notExec := filepath.Join(outsideDir, "noexec.py")
 	_ = os.WriteFile(notExec, []byte("x"), 0o600)
 	link := filepath.Join(outsideDir, "link.py")

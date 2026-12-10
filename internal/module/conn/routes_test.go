@@ -137,7 +137,7 @@ func TestTruncateAndRedactorHelpers(t *testing.T) {
 	if got := truncate(strings.Repeat("x", 400), 300); len(got) != 303 {
 		t.Fatalf("truncate long: %d", len(got))
 	}
-	if r := redactor(config.Connection{}, ""); r("keep") != "keep" {
+	if r := redactor(""); r("keep") != "keep" {
 		t.Fatal("empty secret must be a no-op")
 	}
 }

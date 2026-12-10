@@ -22,7 +22,7 @@ func release(t *testing.T, payload []byte, sumOverride string) *httptest.Server 
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/o/r/releases/download/v9.9.9/checksums.txt", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, "%s  varco_linux_amd64\n%s  varco_linux_arm64\n", hexSum, strings.Repeat("0", 64))
+		_, _ = fmt.Fprintf(w, "%s  varco_linux_amd64\n%s  varco_linux_arm64\n", hexSum, strings.Repeat("0", 64))
 	})
 	mux.HandleFunc("/o/r/releases/download/v9.9.9/varco_linux_amd64", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(payload) })
 	mux.HandleFunc("/o/r/releases/latest", func(w http.ResponseWriter, r *http.Request) {
@@ -33,7 +33,7 @@ func release(t *testing.T, payload []byte, sumOverride string) *httptest.Server 
 
 func target(t *testing.T) string {
 	p := filepath.Join(t.TempDir(), "varco")
-	if err := os.WriteFile(p, []byte("OLD"), 0o755); err != nil {
+	if err := os.WriteFile(p, []byte("OLD"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return p

@@ -62,7 +62,7 @@ func TestAuditLoggerFailures(t *testing.T) {
 	l.Log(audit.Event{Timestamp: "fixed", Error: string(rune(0x7f))}) // still marshals fine
 
 	// Pre-set timestamp is preserved (not overwritten).
-	data, err := os.ReadFile(filepath.Join(l.Path()))
+	data, err := os.ReadFile(l.Path())
 	if err != nil {
 		t.Fatalf("read audit.jsonl: %v", err)
 	}

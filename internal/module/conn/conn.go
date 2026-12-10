@@ -177,7 +177,7 @@ func (m *Module) credential(c config.Connection) (string, error) {
 
 // redactor masks the connection's credential (and derived forms) in text returned to the agent,
 // in case the remote system echoes it back.
-func redactor(c config.Connection, secret string) func(string) string {
+func redactor(secret string) func(string) string {
 	if secret == "" {
 		return func(s string) string { return s }
 	}

@@ -358,7 +358,7 @@ func runUpdate(args []string) error {
 	if *restart {
 		out, err := exec.Command("systemctl", "restart", "varco").CombinedOutput()
 		if err != nil {
-			return fmt.Errorf("systemctl restart varco: %v: %s", err, out)
+			return fmt.Errorf("systemctl restart varco: %w: %s", err, out)
 		}
 		fmt.Println("service restarted")
 		return nil
