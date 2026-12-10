@@ -2,6 +2,7 @@ package ws_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
@@ -133,7 +134,7 @@ func TestWebSocketUpgradeAndDialErrors(t *testing.T) {
 
 func TestWebSocketFrameEdgeCases(t *testing.T) {
 	// Frame exceeding the 32 MiB limit is rejected by ReadFrame.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +171,7 @@ func TestWebSocketFrameEdgeCases(t *testing.T) {
 
 func TestWebSocketReadFrameTruncation(t *testing.T) {
 	// Abrupt connection close mid-frame surfaces a read error to ReadFrame.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

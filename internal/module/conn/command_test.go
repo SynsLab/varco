@@ -494,7 +494,7 @@ func TestReferenceConnectorSuite(t *testing.T) {
 	if _, err := os.Stat(script); err != nil {
 		t.Skip("connectors/ not present")
 	}
-	out, err := exec.Command(py, "-I", script).CombinedOutput()
+	out, err := exec.CommandContext(context.Background(), py, "-I", script).CombinedOutput()
 	if err != nil {
 		t.Fatalf("connector tests failed: %v\n%s", err, out)
 	}

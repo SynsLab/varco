@@ -356,7 +356,7 @@ func runUpdate(args []string) error {
 	}
 	fmt.Printf("updated %s from %s (sha256 %s)\n", res.Target, res.URL, res.SHA256)
 	if *restart {
-		out, err := exec.Command("systemctl", "restart", "varco").CombinedOutput()
+		out, err := exec.CommandContext(ctx, "systemctl", "restart", "varco").CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("systemctl restart varco: %w: %s", err, out)
 		}
