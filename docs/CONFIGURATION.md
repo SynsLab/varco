@@ -41,6 +41,8 @@ tunnel:                             # tunnel mode only
 
 sandbox:
   driver: direct                    # direct | bwrap
+
+connections: {}                     # named API / database gateways, see 1.9
 ```
 
 ### 1.1. Top-level keys
@@ -53,6 +55,7 @@ sandbox:
 | `state_dir` | `VARCO_STATE_DIR` | `/var/lib/varco` | Holds `auth.sha256` (SHA-256 of the API key) and `audit.jsonl`. Must not be empty. Keep it outside the workspace. |
 | `policy_path` | `VARCO_POLICY_PATH` | `/etc/varco/policy.yaml` | Policy file. If the file does not exist, built-in policy defaults apply. `varco init` writes the default policy next to the config file. |
 | `secrets_file` | `VARCO_SECRETS_FILE` | *(empty = disabled)* | Dotenv file of server-side secrets, see [1.2](#12-secrets_file). The daemon refuses to start if it is set but unreadable or malformed. |
+| `connections` | — | *(none)* | Named gateways to HTTP APIs and SQL databases whose credentials only varco holds, see [1.9](#19-connections). |
 | `config` path | `VARCO_CONFIG` | `/etc/varco/varco.yaml` | Config location when `--config` is not passed. (Environment only — not a YAML key.) |
 
 ### 1.2. `secrets_file`
@@ -71,7 +74,9 @@ Rules:
 - Every `exec` call gets these variables in its environment. A secret **overrides** a same-named `env` sent by the caller.
 - Values of **4+ characters** are masked as `[REDACTED:KEY]` in `stdout`/`stderr` returned to the agent. Exact match only (not encoded/transformed forms).
 - **Everything** in the file is masked. Put only real secrets here; send non-secret settings (`PGHOST`, `PGUSER`, …) in the request `env`. A short or common value such as `postgres` would otherwise be masked wherever it appears.
-- The file is read once at startup; restart the daemon to apply changes.
+- The file is read at startup and again on `SIGHUP` (`kill -HUP <pid>` / `systemctl kill -s HUP varco`): a rotated credential applies without a restart (a malformed file on reload is logged and the previous values are kept). Changes to `varco.yaml` still need a restart.
+- Secrets referenced by a [connection](#19-connections) (`secret:`) are **not** exported to `exec`: they stay inside the daemon. Only the remaining entries are injected into commands.
+- When any secret is injected, `PATH`, `HOME`, `PWD`, `SHELL`, `IFS`, `BASH_ENV`, `LD_*`, `DYLD_*`, `PYTHONPATH`/`PYTHONHOME`/`PYTHONSTARTUP`, `NODE_OPTIONS`, `NODE_PATH`, `PERL5*`, `RUBY*` and similar variables sent by the caller are dropped, so an agent cannot inject code into a process that holds credentials. Without injected secrets the caller's `env` is honored as is.
 - Not a hard boundary under `sandbox.driver: direct` (the agent runs as the daemon user and could read the file). Under `bwrap`, `/etc/varco` is not mounted in the sandbox. Also scope the real credentials (read-only DB account, firewall).
 
 ### 1.3. Transport modes
@@ -125,6 +130,77 @@ Behavior of the `bwrap` driver:
 ### 1.8. Environment passed to commands
 
 Regardless of driver, `exec` starts commands with a minimal environment: `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `HOME`, `PWD`, `LANG=C.UTF-8`, plus the caller's `env` and the [secrets](#12-secrets_file). varco's own environment is not inherited.
+
+### 1.9. `connections`
+
+A connection is a named gateway to a protected system. The credential lives in `secrets_file` and is applied by the daemon; an agent only passes the connection name to `conn_http` / `conn_sql` (see SPEC §3). Nothing about a connection's credential is ever returned to the agent, and the daemon refuses to start if a referenced secret is missing (fail closed).
+
+Syntax: one block per connection under `connections:`, two levels of indentation (`name:` then its keys). Lists are inline: `[GET, HEAD]`. A connection name is letters, digits, `_` and `-`.
+
+```yaml
+connections:
+  dms:                                  # HTTP API
+    type: http
+    description: "Document platform (read-only)"
+    url: https://dms.client.internal:8443/api/v1
+    auth: bearer                        # bearer | basic | header | none
+    secret: DMS_TOKEN                   # key in secrets_file
+    allow_methods: [GET, HEAD]
+    allow_paths: ["/nodes/*", "/nodes/*/content", "/search"]
+    ca_file: /etc/varco/client-ca.pem   # private CA of the platform
+    timeout_sec: 120
+  erp:                                  # SQL database
+    type: postgres
+    description: "ERP (read-only role)"
+    host: db.client.internal
+    port: 5432
+    database: erp
+    user: agent_ro
+    secret: ERP_PW
+    sslmode: verify-full
+    max_rows: 10000
+    statement_timeout_sec: 30
+```
+
+**Common keys**
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `type` | required | `http` or `postgres`. |
+| `description` | — | Free text shown by `conn_list`. |
+| `secret` | — | Key in `secrets_file` holding the password/token. Required except for `auth: none`. |
+
+**`type: http`**
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `url` | required | Base URL, `https://` (plain `http://` only with `allow_insecure_http: true`). No credentials, query string or fragment in it. Agent paths are appended to it. |
+| `auth` | `bearer` if `secret` is set, else `none` | `bearer`: `Authorization: Bearer <secret>`. `basic`: `Authorization: Basic base64(user:secret)` (needs `user`). `header`: `<header>: <secret>` (needs `header`). `none`: no credential. Always replaces a same-named header sent by the caller; a credential containing CR/LF is refused. |
+| `user` | — | Username for `auth: basic`. |
+| `header` | — | Header name for `auth: header` (e.g. `X-Api-Key`). |
+| `allow_methods` | `[GET, HEAD]` | Allowed methods among `GET, HEAD, POST, PUT, PATCH, DELETE`. Keep it read-only unless the use case needs more. |
+| `allow_paths` | *(any path under `url`)* | Path patterns (must start with `/`). `*` matches one segment (or a glob inside it, `*.pdf`); a trailing `/**` matches any depth. Matched after the path is validated (`.`, `..`, `?`, `#`, `//` and `\` are refused). |
+| `ca_file` | system roots | PEM bundle added to the trust store for a private CA. TLS ≥ 1.2, certificates are always verified. |
+| `allow_insecure_http` | `false` | Permit a plain `http://` URL (credentials travel in clear: only for loopback/trusted segments). |
+| `timeout_sec` | `60` | Whole-request timeout. |
+
+Behavior: redirects are never followed (a redirect could carry the credential to another host; `Location` is returned with its query stripped), ambient proxy variables are ignored, only `Accept`, `Content-Type`, `Range`, `Accept-Language` can be set by the caller, and any occurrence of the credential in a response or error is masked. Connections are operator-declared, so `network.block_private_ips` / `allow_domains` (which govern `net_fetch`) do not apply: a connection to a private address is allowed on purpose.
+
+**`type: postgres`**
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `host`, `database`, `user` | required | Target. |
+| `port` | `5432` | |
+| `sslmode` | `prefer` | `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`. Use `verify-full` (or at least `require`) across a network. |
+| `max_rows` | `10000` | Row cap per call; a request may lower it, never raise it. |
+| `statement_timeout_sec` | `30` | Server-side statement timeout, also bounds the call. |
+
+Behavior: every call uses a fresh session (no state shared between calls) opened with `default_transaction_read_only=on`, runs one statement inside a read-only transaction, and rolls it back. Parameters are bound, never interpolated. Do not rely on this alone: use a dedicated role with `SELECT` on the needed tables/views only.
+
+**Build option.** The PostgreSQL driver is the only third-party dependency of varco. A binary built with `go build -tags nosql ./cmd/varco` contains no database driver (HTTP connections still work; `conn_sql` returns an error).
+
+**Security prerequisites.** Connections only protect the credential if the agent's commands cannot read the daemon: use `sandbox.driver: bwrap` (the daemon process, `/etc/varco` and the state directory are invisible in the sandbox) or run commands as a different unix user. With `driver: direct` varco logs a warning at startup, because the agent runs as the daemon user and could read the secrets file or the daemon's memory.
 
 ---
 
@@ -221,7 +297,7 @@ Controls the `net_fetch` tool (HTTP(S) only) and the `bwrap` network namespace.
 | Command | Flags | Description |
 | :--- | :--- | :--- |
 | `varco init` | `--config` (default `/etc/varco/varco.yaml`), `--mode` (`expose`), `--listen` (`0.0.0.0:8443`), `--workspace`, `--state-dir`, `--force` | Writes `varco.yaml` and a default `policy.yaml`, creates the workspace and state dir, generates the API key (printed **once**; only its SHA-256 is stored) and, in `expose` mode, the TLS certificate. `--force` regenerates an existing key. It does not write `secrets_file` or `tunnel.*` — add them to the generated file. |
-| `varco serve` | `--config` | Runs the daemon. Fails if no API key was initialized. |
+| `varco serve` | `--config` | Runs the daemon. Fails if no API key was initialized. `SIGHUP` reloads `secrets_file`. |
 | `varco rotate-key` | `--config` | Revokes the current key and prints a new one (once). |
 | `varco status` | `--config` | Prints mode, listen address, workspace, sandbox driver, network state and whether a key exists. |
 | `varco mcp` | `--config` | Serves the same tools as an MCP server over stdio (JSON-RPC 2.0); no network listener and no API key needed. |
@@ -233,7 +309,7 @@ Controls the `net_fetch` tool (HTTP(S) only) and the `bwrap` network namespace.
 | File | Content |
 | :--- | :--- |
 | `auth.sha256` | SHA-256 of the current API key (mode `0600`). |
-| `audit.jsonl` | One JSON event per call: time, remote address, method/path, action (`exec`, `fs_read`, `fs_write`, `fs_list`, `fs_upload`, `fs_download`, `fs_raw`, `net_fetch`), target, `allow`/`deny` decision, status, duration, error. Request bodies, environment variables and secrets are never logged. |
+| `audit.jsonl` | One JSON event per call: time, remote address, method/path, action (`exec`, `fs_read`, `fs_write`, `fs_list`, `fs_upload`, `fs_download`, `fs_raw`, `net_fetch`, `conn_list`, `conn_http`, `conn_sql`), target, `allow`/`deny` decision, status, duration, error. Request bodies, environment variables and secrets are never logged (for `conn_sql` the query text, truncated to 300 characters, and for `conn_http` the connection, method and path are logged; query parameters and headers are not). |
 
 ---
 

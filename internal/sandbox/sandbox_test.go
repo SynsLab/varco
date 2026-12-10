@@ -207,3 +207,19 @@ func TestBwrapNetworkIsolation(t *testing.T) {
 		t.Fatalf("did not expect --unshare-net when AllowNetwork=true, got:\n%s", res.Stdout)
 	}
 }
+
+func TestWorkspaceUsage(t *testing.T) {
+	ws := t.TempDir()
+	if n, err := sandbox.WorkspaceUsage(ws); err != nil || n != 0 {
+		t.Fatalf("empty workspace: %d %v", n, err)
+	}
+	_ = os.MkdirAll(filepath.Join(ws, "a", "b"), 0o750)
+	_ = os.WriteFile(filepath.Join(ws, "x"), make([]byte, 10), 0o600)
+	_ = os.WriteFile(filepath.Join(ws, "a", "b", "y"), make([]byte, 32), 0o600)
+	if n, err := sandbox.WorkspaceUsage(ws); err != nil || n != 42 {
+		t.Fatalf("usage = %d, %v; want 42", n, err)
+	}
+	if _, err := sandbox.WorkspaceUsage(filepath.Join(ws, "missing")); err == nil {
+		t.Fatal("expected error for missing workspace")
+	}
+}

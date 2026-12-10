@@ -16,6 +16,7 @@ import (
 	"github.com/SynsLab/varco/internal/auth"
 	"github.com/SynsLab/varco/internal/config"
 	"github.com/SynsLab/varco/internal/module"
+	connmod "github.com/SynsLab/varco/internal/module/conn"
 	execmod "github.com/SynsLab/varco/internal/module/exec"
 	fsmod "github.com/SynsLab/varco/internal/module/fs"
 	netmod "github.com/SynsLab/varco/internal/module/net"
@@ -168,6 +169,21 @@ func runServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go func() {
+		for range hup {
+			if reloadSecrets == nil {
+				continue
+			}
+			if err := reloadSecrets(); err != nil {
+				log.Printf("secrets reload failed (keeping previous values): %v", err)
+			} else {
+				log.Printf("secrets reloaded")
+			}
+		}
+	}()
+
 	handler := api.NewRouter(cfg.Mode, ks, reg)
 	return tr.Serve(ctx, handler)
 }
@@ -240,6 +256,9 @@ func runMCP(args []string) error {
 	return api.ServeMCPStdio(ctx, reg)
 }
 
+// reloadSecrets re-reads the secrets file; set by buildRuntime, triggered by SIGHUP in serve.
+var reloadSecrets func() error
+
 func buildRuntime(cfgPath string) (config.Config, *module.Registry, *auth.KeyStore, error) {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -259,18 +278,48 @@ func buildRuntime(cfgPath string) (config.Config, *module.Registry, *auth.KeySto
 		return cfg, nil, nil, err
 	}
 
-	secretVals, err := secrets.Load(cfg.SecretsFile)
+	store, err := secrets.NewStore(cfg.SecretsFile)
 	if err != nil {
 		return cfg, nil, nil, err
+	}
+	reloadSecrets = store.Reload
+
+	// Secrets referenced by a connection stay inside the daemon: they are never exported to
+	// the environment of commands run by the agent.
+	var connSecrets []string
+	for _, c := range cfg.Connections {
+		if c.Secret != "" {
+			connSecrets = append(connSecrets, c.Secret)
+		}
 	}
 
 	aud := audit.NewLogger(cfg.StateDir)
 	ks := auth.NewKeyStore(cfg.StateDir)
 
 	reg := module.NewRegistry(
-		execmod.New(runner, pol, aud).WithSecrets(secretVals),
+		execmod.New(runner, pol, aud).WithSecretSource(func() map[string]string {
+			return store.Snapshot(connSecrets...)
+		}),
 		fsmod.New(cfg.Workspace, pol, aud),
 		netmod.New(cfg.Workspace, pol, aud),
 	)
+	if len(cfg.Connections) > 0 {
+		cm, err := connmod.New(connmod.Options{
+			Workspace:   cfg.Workspace,
+			Policy:      pol,
+			Audit:       aud,
+			Connections: cfg.Connections,
+			Secrets:     store,
+		})
+		if err != nil {
+			return cfg, nil, nil, err
+		}
+		reg.Register(cm)
+		if cfg.Sandbox.Driver == "direct" {
+			log.Printf("WARNING: connections are configured but sandbox.driver is \"direct\": commands run as the daemon user and share its " +
+				"process space, so a hostile agent could read the secrets file or daemon memory. Use sandbox.driver: bwrap (or a separate unix user) " +
+				"for a real boundary.")
+		}
+	}
 	return cfg, reg, ks, nil
 }

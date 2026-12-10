@@ -102,20 +102,36 @@ For NAT'd VMs use `relay` mode (outbound WebSocket to `varco-relay`, zero inboun
 | `fs_upload` | `POST /v1/fs/upload` | Upload a binary-safe file (base64) into the workspace, with SHA-256 integrity |
 | `fs_download` | `POST /v1/fs/download` | File `size` + `sha256` (full file). Base64 `content_b64` only if `include_content: true` — **off by default for the MCP tool** so large binaries never enter the model context |
 | — (HTTP only) | `GET /v1/fs/raw?path=` | Stream a file as raw bytes (no base64, Range supported, up to `fs.max_stream_bytes`). For connectors/backends, not for LLMs |
-| `net_fetch` | `POST /v1/net/fetch` | Policy-controlled outbound HTTP(S) request (download, scrape, API call) |
+| `net_fetch` | `POST /v1/net/fetch` | Policy-controlled outbound HTTP(S) request (download, scrape, API call). Anonymous: it carries no credentials of its own |
+| `conn_list` | `GET /v1/conn/list` | Names/targets of the **connections** the operator configured (no credentials) |
+| `conn_http` | `POST /v1/conn/http` | Call a configured HTTP API; varco adds the authentication. Response inline when small, or streamed into the workspace with `save_path` |
+| `conn_sql` | `POST /v1/conn/sql` | Run one **read-only** SQL statement on a configured database; results inline, or saved as CSV / JSONL / a single binary value (`blob`) |
 
 All paths are **workspace-relative**. `../` traversal and symlink escapes are blocked server-side by `sandbox.ResolveWorkspacePath`.
 
 ### 3.1. Recipe: pull files from a database / internal API
 
-No dedicated SQL or vendor module is needed: the agent writes and runs a script in the workspace.
+The credentials never reach the agent. The operator declares **connections** (see [`CONFIGURATION.md`](CONFIGURATION.md) §1.9); varco holds the secrets and the agent only names a connection.
 
-1. **Operator, once:** put the network path in place on the VM (VPN, firewall rules limited to the DB and API hosts), preinstall system packages (`python3`, `python3-venv`, DB client/driver such as `freetds`/`unixodbc`/`postgresql-client`), and write real secrets to `secrets_file` (e.g. `PGPASSWORD`, `API_TOKEN`). Use a read-only DB account. See SPEC §4.1 and [`CONFIGURATION.md`](CONFIGURATION.md).
-2. **Agent:** `exec python3 -m venv .venv` then `exec .venv/bin/pip install psycopg[binary] requests`; `fs_write` a script that reads credentials from the environment and writes results under the workspace; `exec` it (non-secret settings such as `PGHOST` go in `env`); call `fs_download` (metadata only) to get the path, size and SHA-256 of the result — never pull the content into the model context.
-3. **Connector/backend (not the LLM):** stream the file with `GET /v1/fs/raw?path=...` (no base64, resumable, up to `fs.max_stream_bytes`, 1 GiB by default) and verify the SHA-256.
-4. For recurring jobs, freeze the script on the VM and have the agent call it instead of regenerating SQL each time.
+1. **Operator, once:** put the network path in place on the VM (VPN, firewall rules limited to the DB and API hosts), create a least-privilege account (read-only role on the needed tables/views, scoped API token), write the credentials to `secrets_file`, declare the connections in `varco.yaml`, and run varco with `sandbox.driver: bwrap` (see *Security model* below).
+2. **Agent** (no code to write, nothing to install):
+   - `conn_list` → discover the connections.
+   - `conn_sql {connection: "erp", query: "SELECT id, name FROM docs WHERE dossier = $1", params: ["A-123"]}` → rows.
+   - `conn_sql {..., query: "SELECT content FROM docs WHERE id = $1", params: [7], format: "blob", save_path: "out/doc7.pdf"}` → the binary lands in the workspace; the response carries only `bytes` + `sha256`.
+   - `conn_http {connection: "dms", path: "/nodes/<id>/content", save_path: "out/<id>.pdf"}` → file downloaded by varco with the token it holds.
+3. **Connector/backend (not the LLM):** stream the files with `GET /v1/fs/raw?path=...` (no base64, resumable, up to `fs.max_stream_bytes`) and verify the SHA-256 returned by the previous call.
 
-Runnable reference: `make e2e-postgres` (Postgres in docker, 8 MiB `bytea` exported and verified by SHA-256) and `make e2e-bwrap` (same checks inside the `bwrap` sandbox on Linux).
+Free-form scripts remain possible (`exec` + Python + `pip`) for anything a connection does not cover, but they only get what you inject: see *Security model*.
+
+#### Security model — what the agent can and cannot get
+
+| Mechanism | Agent can read the credential? | Notes |
+| :--- | :--- | :--- |
+| `conn_http` / `conn_sql` (connections) | **No** | The daemon holds the secret; it is not in the environment, not in files, not in responses (echoes are masked), and `exec` never receives it. The agent can only *use* the allowed actions: limit them. |
+| `secrets_file` entries not used by a connection | Yes (in `exec` env, masked in output) | Convenience for scripts. Not a boundary: encoded output, files and network exfiltration bypass the masking. |
+| Caller `env` in `exec` | n/a | When any secret is injected, loader/search-path variables from the caller (`PATH`, `LD_PRELOAD`, `PYTHONPATH`, …) are dropped so an agent cannot inject code into a process that holds credentials. |
+
+For connections to be a real boundary the agent must not share the daemon's identity: use `sandbox.driver: bwrap` (the daemon process, `/etc/varco` and the state dir are invisible inside the sandbox) or run commands under a different unix user. With `direct` varco logs a warning at startup. Least privilege on the remote side (read-only DB role limited to views, API token scoped to read) remains the operator's responsibility: an agent can do anything the connection allows.
 
 ---
 

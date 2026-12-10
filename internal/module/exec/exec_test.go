@@ -136,3 +136,53 @@ func TestExecWithoutSecretsKeepsEnv(t *testing.T) {
 		t.Fatalf("unexpected: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func execRun(t *testing.T, mod *execmod.Module, body string) sandbox.ExecResult {
+	t.Helper()
+	mux := http.NewServeMux()
+	mod.RegisterRoutes(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/exec", bytes.NewBufferString(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	var out sandbox.ExecResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestExecEnvHijackingBlockedOnlyWhenSecretsAreInjected(t *testing.T) {
+	runner, _ := sandbox.New("direct", t.TempDir())
+	body := `{"command":"sh","args":["-c","echo path=$PATH; echo ld=$LD_PRELOAD; echo py=$PYTHONPATH; echo safe=$MY_FLAG; echo tok=$TOKEN"],` +
+		`"env":{"PATH":"/tmp/evil","LD_PRELOAD":"/tmp/evil.so","PYTHONPATH":"/tmp/evil","DYLD_INSERT_LIBRARIES":"x","MY_FLAG":"ok"}}`
+
+	// With secrets: loader/search-path variables from the caller are dropped, the rest is kept.
+	withSecrets := execmod.New(runner, policy.Default(), audit.NewLogger(t.TempDir())).WithSecrets(map[string]string{"TOKEN": "tok-12345678"})
+	out := execRun(t, withSecrets, body)
+	if strings.Contains(out.Stdout, "/tmp/evil") || !strings.Contains(out.Stdout, "safe=ok") || !strings.Contains(out.Stdout, "[REDACTED:TOKEN]") {
+		t.Fatalf("hijack variables must be dropped when secrets are injected: %q", out.Stdout)
+	}
+
+	// Without secrets nothing is held that could be stolen: the caller keeps full control (e.g. venv PATH).
+	plain := execmod.New(runner, policy.Default(), audit.NewLogger(t.TempDir()))
+	out = execRun(t, plain, body)
+	if !strings.Contains(out.Stdout, "path=/tmp/evil") || !strings.Contains(out.Stdout, "py=/tmp/evil") {
+		t.Fatalf("without secrets the caller env must be honored: %q", out.Stdout)
+	}
+}
+
+func TestExecSecretSourceIsReadOnEveryCall(t *testing.T) {
+	runner, _ := sandbox.New("direct", t.TempDir())
+	current := map[string]string{"TOKEN": "first-value-1"}
+	mod := execmod.New(runner, policy.Default(), audit.NewLogger(t.TempDir())).WithSecretSource(func() map[string]string { return current })
+	body := `{"command":"sh","args":["-c","echo $TOKEN"]}`
+	if out := execRun(t, mod, body); !strings.Contains(out.Stdout, "[REDACTED:TOKEN]") {
+		t.Fatalf("first: %q", out.Stdout)
+	}
+	current = map[string]string{} // secret rotated away / excluded
+	if out := execRun(t, mod, body); strings.Contains(out.Stdout, "REDACTED") || strings.Contains(out.Stdout, "first-value") {
+		t.Fatalf("source change not applied: %q", out.Stdout)
+	}
+}

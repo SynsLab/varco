@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"mime"
 	"net/http"
 	"os"
@@ -566,19 +565,7 @@ func (m *Module) checkWorkspaceQuota(delta int64, replacing string) error {
 	if m.policy.FS.MaxWorkspaceBytes <= 0 {
 		return nil
 	}
-	var used int64
-	err := filepath.WalkDir(m.workspace, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
-			info, err := d.Info()
-			if err == nil {
-				used += info.Size()
-			}
-		}
-		return nil
-	})
+	used, err := sandbox.WorkspaceUsage(m.workspace)
 	if err != nil {
 		// Quota cannot be verified; fail closed.
 		return fmt.Errorf("compute workspace usage: %w", err)

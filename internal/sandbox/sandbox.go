@@ -302,3 +302,20 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 func (b *limitedBuffer) String() string {
 	return b.buf.String()
 }
+
+// WorkspaceUsage returns the total size in bytes of regular files under workspace.
+func WorkspaceUsage(workspace string) (int64, error) {
+	var used int64
+	err := filepath.WalkDir(workspace, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			if info, err := d.Info(); err == nil {
+				used += info.Size()
+			}
+		}
+		return nil
+	})
+	return used, err
+}

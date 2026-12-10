@@ -13,6 +13,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // minRedactLen avoids masking very short values, which would corrupt unrelated output.
@@ -98,4 +99,64 @@ func Redact(s string, secrets map[string]string) string {
 		s = strings.ReplaceAll(s, secrets[name], "[REDACTED:"+name+"]")
 	}
 	return s
+}
+
+// Store holds the daemon's secrets and can re-read them from disk (on SIGHUP) so a rotated
+// credential takes effect without a restart. A nil *Store behaves as an empty store.
+type Store struct {
+	path string
+	mu   sync.RWMutex
+	vals map[string]string
+}
+
+// NewStore loads path (an empty path yields an empty store).
+func NewStore(path string) (*Store, error) {
+	s := &Store{path: path}
+	if err := s.Reload(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Reload re-reads the secrets file. On error the previous values are kept.
+func (s *Store) Reload() error {
+	if s == nil {
+		return nil
+	}
+	vals, err := Load(s.path)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.vals = vals
+	s.mu.Unlock()
+	return nil
+}
+
+// Get returns one secret value.
+func (s *Store) Get(key string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, ok := s.vals[key]
+	return v, ok
+}
+
+// Snapshot returns a copy of all secrets, omitting the keys listed in exclude.
+func (s *Store) Snapshot(exclude ...string) map[string]string {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]string, len(s.vals))
+	for k, v := range s.vals {
+		out[k] = v
+	}
+	for _, k := range exclude {
+		delete(out, k)
+	}
+	return out
 }

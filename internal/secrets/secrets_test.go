@@ -74,3 +74,59 @@ func TestRedact(t *testing.T) {
 		t.Fatal("unexpected redact of empty input / nil secrets")
 	}
 }
+
+func TestStore(t *testing.T) {
+	var nilStore *secrets.Store
+	if _, ok := nilStore.Get("X"); ok || nilStore.Snapshot() != nil || nilStore.Reload() != nil {
+		t.Fatal("nil store must behave as empty")
+	}
+
+	p := writeFile(t, "A=1111\nB=2222\nC=3333\n")
+	s, err := secrets.NewStore(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := s.Get("A"); !ok || v != "1111" {
+		t.Fatalf("Get: %q %v", v, ok)
+	}
+	snap := s.Snapshot("B", "missing")
+	if len(snap) != 2 || snap["B"] != "" || snap["C"] != "3333" {
+		t.Fatalf("Snapshot exclude: %v", snap)
+	}
+	snap["A"] = "mutated" // the snapshot is a copy
+	if v, _ := s.Get("A"); v != "1111" {
+		t.Fatal("snapshot aliases the store")
+	}
+
+	if err := os.WriteFile(p, []byte("A=rotated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := s.Get("A"); v != "rotated" {
+		t.Fatalf("reload: %q", v)
+	}
+	if _, ok := s.Get("B"); ok {
+		t.Fatal("removed secret still present after reload")
+	}
+
+	// A broken file keeps the previous values.
+	if err := os.WriteFile(p, []byte("garbage line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reload(); err == nil {
+		t.Fatal("expected reload error")
+	}
+	if v, _ := s.Get("A"); v != "rotated" {
+		t.Fatal("failed reload must keep previous secrets")
+	}
+
+	if _, err := secrets.NewStore(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+	empty, err := secrets.NewStore("")
+	if err != nil || len(empty.Snapshot()) != 0 {
+		t.Fatalf("empty path store: %v", err)
+	}
+}

@@ -32,6 +32,8 @@ type Config struct {
 	Relay       RelayConfig   `yaml:"relay" json:"relay"`
 	Tunnel      TunnelConfig  `yaml:"tunnel" json:"tunnel"`
 	Sandbox     SandboxConfig `yaml:"sandbox" json:"sandbox"`
+	// Connections are named gateways (HTTP APIs, SQL databases) whose credentials only varco holds.
+	Connections []Connection `yaml:"connections" json:"connections,omitempty"`
 }
 
 type TLSConfig struct {
@@ -166,7 +168,7 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("invalid sandbox driver %q (expected direct or bwrap)", c.Sandbox.Driver)
 	}
-	return nil
+	return validateConnections(c.Connections)
 }
 
 func applyEnv(cfg *Config) {
@@ -210,6 +212,8 @@ func applyEnv(cfg *Config) {
 
 func parseSimpleYAML(raw string, cfg *Config) {
 	var section string
+	conns := newConnParser()
+	defer func() { cfg.Connections = conns.result() }()
 	for _, line := range strings.Split(raw, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -228,13 +232,17 @@ func parseSimpleYAML(raw string, cfg *Config) {
 
 		if !isIndented && val == "" {
 			section = key
+			conns.reset()
 			continue
 		}
 		if !isIndented {
 			section = ""
+			conns.reset()
 		}
 
 		switch section {
+		case "connections":
+			conns.line(len(line)-len(strings.TrimLeft(line, " \t")), key, val)
 		case "":
 			switch key {
 			case "mode":

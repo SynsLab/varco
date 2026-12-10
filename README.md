@@ -134,6 +134,27 @@ POST /v1/exec
 {"command": "python3", "args": ["export.py"], "env": {"PGHOST": "db.internal", "PGUSER": "readonly"}}
 ```
 
+**Connections** — let the agent reach a database or an API **without ever holding the credential**. varco keeps the secret and applies it; the agent only names the connection (`conn_sql`, `conn_http`):
+
+```yaml
+# varco.yaml
+connections:
+  erp:
+    type: postgres
+    host: db.internal
+    database: erp
+    user: agent_ro            # a read-only role
+    secret: ERP_PW            # key in secrets_file, never given to the agent
+    sslmode: verify-full
+  dms:
+    type: http
+    url: https://dms.client.internal/api
+    secret: DMS_TOKEN
+    allow_paths: ["/nodes/*", "/nodes/*/content"]
+```
+
+Run with `sandbox.driver: bwrap` so the agent cannot read the daemon. Details: [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) §1.9 and [`docs/AGENT_TOOLS.md`](docs/AGENT_TOOLS.md).
+
 **`policy.yaml`** (lists are written as `- item` blocks; a list you write replaces the default):
 
 ```yaml
@@ -149,7 +170,7 @@ network:
     - "dms.client.internal"
 ```
 
-Restart `varco serve` after editing `varco.yaml`, `policy.yaml` or the secrets file.
+Restart `varco serve` after editing `varco.yaml` or `policy.yaml`. Secrets can be reloaded without a restart: `kill -HUP $(pidof varco)`.
 
 ---
 
@@ -168,7 +189,9 @@ varco/
 │   ├── sandbox/            # OS confinement abstraction (direct, bwrap)
 │   ├── module/             # Extensible capability registry
 │   │   ├── exec/           # POST /v1/exec (bounded command execution)
-│   │   └── fs/             # POST /v1/fs/{read,write,list} (workspace-jailed FS)
+│   │   ├── fs/             # /v1/fs/* (workspace-jailed FS, upload/download, raw streaming)
+│   │   ├── net/            # POST /v1/net/fetch (policy-controlled outbound HTTP)
+│   │   └── conn/           # /v1/conn/* (credential-holding API & SQL connections)
 │   ├── transport/          # Pluggable connectivity (local, expose, relay, tunnel)
 │   └── api/                # HTTP router, healthz, middleware, MCP adapter
 ├── deploy/

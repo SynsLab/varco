@@ -123,6 +123,30 @@ Stream a workspace file as `application/octet-stream`: no base64, no JSON, no bu
 - Typical flow: call `fs_download` (metadata only) to get the expected `size`/`sha256`, stream with `/v1/fs/raw`, then verify the digest.
 - In `relay` mode every message is fully buffered by the relay (request bodies are capped at 16 MiB and responses wait at most 60 s), so use `expose`, `local` or `tunnel` mode for large files.
 
+### Connections: `GET /v1/conn/list`, `POST /v1/conn/http`, `POST /v1/conn/sql`
+Named gateways to protected systems. The operator declares them in `varco.yaml` (`connections:`, see [`CONFIGURATION.md`](CONFIGURATION.md)); the daemon holds the credential and applies it itself. The agent only passes a connection name. Errors use the usual JSON `{"error": "..."}` with `400` (bad request), `403` (policy / allowlist), `404` (unknown connection), `413` (output over the size limit), `502` (remote failure), `503` (credential unavailable: fail closed, nothing is sent unauthenticated).
+
+`GET /v1/conn/list` → `{"connections": [{"name","type","description","target","allow_methods","allow_paths","max_rows"}]}` (never credentials).
+
+`POST /v1/conn/http`
+```json
+{"connection": "dms", "method": "GET", "path": "/nodes/42/content", "query": {"a": "b"},
+ "headers": {"Accept": "application/pdf"}, "body": "", "save_path": "out/42.pdf", "overwrite": false, "max_bytes": 0}
+```
+- `path` is appended to the connection URL; `.`/`..`, `?`, `#`, `//` and `\` are refused (use `query`). It must match `allow_paths` (`*` = one segment or glob within it, trailing `/**` = any depth) and `method` must be in `allow_methods` (default `GET`, `HEAD`).
+- Only `Accept`, `Content-Type`, `Range`, `Accept-Language` may be set by the caller; authentication is always applied (and replaces any same-named caller header). Redirects are **not followed** (`Location` is returned with its query stripped) and ambient proxies are ignored.
+- Response: `{"connection","status_code","headers","body"|"body_omitted","body_truncated","bytes_read","sha256","saved_path","duration_ms"}`. Inline bodies are capped at 64 KiB; non-UTF-8 bodies are omitted (use `save_path`). With `save_path`, a 2xx body is streamed to the workspace atomically (temp file + rename), bounded by `fs.max_stream_bytes`, `max_workspace_bytes` and `max_bytes`; non-2xx bodies come back inline and nothing is saved. Any occurrence of the credential in headers/body/errors is masked.
+
+`POST /v1/conn/sql`
+```json
+{"connection": "erp", "query": "SELECT id, name FROM docs WHERE dossier = $1", "params": ["A-123"],
+ "format": "json", "save_path": "", "overwrite": false, "max_rows": 0}
+```
+- One statement per call, executed in a **read-only transaction** on a fresh session, with a server-side statement timeout (`statement_timeout_sec`, default 30) and a row cap (`max_rows`, default 10000; a request may lower it, never raise it). Parameters are bound (`$1`, `$2`, …); only JSON scalars are accepted.
+- `format`: without `save_path` → `json` (default, rows in `rows`) or `csv` (text in `csv`); inline output is capped at 128 KiB (`truncated: true` when cut). With `save_path` → `csv` (default), `jsonl`, or `blob` (one row, one `bytea`/text column written as raw bytes).
+- Response: `{"connection","columns","rows"|"csv","row_count","truncated","saved_path","bytes","sha256","duration_ms"}`. Saved results are not also returned inline.
+- Safety does not depend on parsing the SQL: the account should be a least-privilege read-only role, and the transaction is read-only as a second barrier.
+
 ### `POST /v1/net/fetch`
 Perform a policy-controlled outbound HTTP(S) request (download, scrape, or external API call).
 
@@ -200,7 +224,9 @@ network:
 
 Set `secrets_file: /etc/varco/secrets.env` in `varco.yaml` (or `VARCO_SECRETS_FILE`) to a dotenv-style file (`KEY=VALUE`, `#` comments, optional `export` and quotes; mode `0600`, owned by the daemon user). Every `exec` call then receives these variables in its environment:
 
-- Server secrets **override** any same-named `env` sent by the caller.
+- Server secrets **override** any same-named `env` sent by the caller, and loader/search-path variables from the caller (`PATH`, `LD_PRELOAD`, `PYTHONPATH`, …) are dropped while secrets are injected.
+- Secrets referenced by a `connections:` entry are never injected: they stay inside the daemon (see the Connections API above and `CONFIGURATION.md` §1.9).
+- The file is re-read on `SIGHUP`.
 - Every secret value of 4+ characters is **masked** as `[REDACTED:NAME]` in `stdout`/`stderr`, so a script that echoes a password does not leak it into the agent's context.
 - Put only real secrets in this file (everything in it is masked); pass non-secret settings such as `PGHOST` or `PGUSER` in the request `env`. libpq-based tools read `PGPASSWORD` natively, so `psql` and `psycopg` need no credential on the command line.
 - Masking matches exact values only (not encoded or transformed forms). With the `direct` driver the agent runs as the daemon user and could read the file itself; with `bwrap`, `/etc/varco` is not mounted in the sandbox. Treat this as protection against accidental disclosure, and keep network/DB-account scoping as the real boundary.
