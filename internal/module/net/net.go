@@ -193,7 +193,7 @@ func (m *Module) fetch(ctx context.Context, req FetchRequest) (FetchResponse, er
 		maxBytes = m.policy.Network.MaxResponseBytes
 	}
 	if maxBytes <= 0 {
-		maxBytes = 5 * 1024 * 1024
+		maxBytes = 100 * 1024 * 1024
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)

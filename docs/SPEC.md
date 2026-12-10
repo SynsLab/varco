@@ -96,15 +96,32 @@ Response (`200 OK`):
 - The total workspace size is capped by `fs.max_workspace_bytes` (fail-closed).
 
 ### `POST /v1/fs/download`
-Download a file from the workspace as base64 with SHA-256 integrity.
+Get a workspace file's integrity metadata and, optionally, its content as base64.
 
-Request: `{"path": "data/report.pdf", "max_bytes": 1048576}`
+Request: `{"path": "data/report.pdf", "max_bytes": 1048576, "include_content": true}`
+
+| Field | Default | Description |
+| :--- | :--- | :--- |
+| `path` | required | Workspace-relative path to a regular file |
+| `include_content` | `true` on HTTP, `false` for the MCP tool `fs_download` | Return the base64 payload. The MCP default is metadata-only so an LLM agent never pulls a large binary into its context by accident |
+| `max_bytes` | `fs.max_file_bytes` | Cap on returned payload bytes (clamped to `fs.max_file_bytes`); ignored when `include_content` is false |
+
 Response:
 ```json
 {"path": "data/report.pdf", "content_b64": "JVBERi0xLj...", "size": 1048576, "sha256": "9f86d0818...", "truncated": false}
 ```
 
-- `sha256` covers the **full file**; when `truncated: true` it does not match the returned (partial) content.
+- With `include_content: false`, `content_b64` is omitted and only `path`, `size`, `sha256`, `truncated` are returned.
+- `size` and `sha256` always describe the **full file** (hashed by streaming, no memory cost); when `truncated: true` the digest does not match the returned partial content.
+
+### `GET /v1/fs/raw?path=<workspace-relative path>`
+Stream a workspace file as `application/octet-stream`: no base64, no JSON, no buffering in memory. Intended for connectors/backends moving real documents (it bypasses the LLM context entirely).
+
+- Supports HTTP `Range` requests (resumable downloads), `Content-Length`, `Last-Modified`, and `Content-Disposition: attachment`.
+- Subject to the same path policy as other `fs` calls; the file size is capped by `fs.max_stream_bytes` (default 1 GiB), **not** `fs.max_file_bytes`.
+- Errors are JSON: `400` missing `path`, `403` policy denial / not a regular file / over `max_stream_bytes`, `404` not found.
+- Typical flow: call `fs_download` (metadata only) to get the expected `size`/`sha256`, stream with `/v1/fs/raw`, then verify the digest.
+- In `relay` mode every message is fully buffered by the relay (request bodies are capped at 16 MiB and responses wait at most 60 s), so use `expose`, `local` or `tunnel` mode for large files.
 
 ### `POST /v1/net/fetch`
 Perform a policy-controlled outbound HTTP(S) request (download, scrape, or external API call).
@@ -148,21 +165,22 @@ exec:
     - reboot
     - mkfs
     - dd
-  max_timeout_sec: 120
+  max_timeout_sec: 300
   max_output_bytes: 1048576
 
 fs:
   allow_paths: ["."]
   deny_paths: [".git/hooks", ".env"]
-  max_file_bytes: 5242880
-  max_workspace_bytes: 536870912
+  max_file_bytes: 104857600       # 100 MiB
+  max_workspace_bytes: 2147483648 # 2 GiB
+  max_stream_bytes: 1073741824    # 1 GiB, GET /v1/fs/raw
 
 network:
   enabled: true
   allow_domains: []
   deny_domains: []
   block_private_ips: true
-  max_response_bytes: 5242880
+  max_response_bytes: 104857600
   max_timeout_sec: 30
 ```
 
@@ -172,7 +190,24 @@ network:
 - `fs.max_workspace_bytes` caps total workspace disk usage; uploads and writes that would exceed it are rejected (fail-closed).
 - When `network.enabled` is `false`, `POST /v1/net/fetch` (`net_fetch`) is denied, and the `bwrap` sandbox driver isolates `exec` commands with `--unshare-net` (note: the `direct` driver cannot unshare network namespaces without privileges).
 - `network.deny_domains` takes precedence over `network.allow_domains` (supports exact and `*.domain` wildcard matching), and `network.block_private_ips: true` blocks loopback, RFC1918/RFC4193 private, and link-local (`169.254.169.254`) IPs both pre-flight and after DNS resolution (including redirects).
+- Default limits are sized for real documents: `fs.max_file_bytes` 100 MiB, `fs.max_workspace_bytes` 2 GiB, `fs.max_stream_bytes` 1 GiB, `network.max_response_bytes` 100 MiB, `exec.max_timeout_sec` 300. Lower them in `policy.yaml` for stricter deployments.
+- The complete list of options and their semantics is in [`CONFIGURATION.md`](CONFIGURATION.md).
 - Signed URLs (S3 presigned, GCS signed, etc.) are permitted when their host is allowed; query strings and fragments are stripped from audit logs, error messages, and responses so signature credentials never persist.
+
+---
+
+### 4.1. Server-side secrets (`secrets_file`)
+
+Set `secrets_file: /etc/varco/secrets.env` in `varco.yaml` (or `VARCO_SECRETS_FILE`) to a dotenv-style file (`KEY=VALUE`, `#` comments, optional `export` and quotes; mode `0600`, owned by the daemon user). Every `exec` call then receives these variables in its environment:
+
+- Server secrets **override** any same-named `env` sent by the caller.
+- Every secret value of 4+ characters is **masked** as `[REDACTED:NAME]` in `stdout`/`stderr`, so a script that echoes a password does not leak it into the agent's context.
+- Put only real secrets in this file (everything in it is masked); pass non-secret settings such as `PGHOST` or `PGUSER` in the request `env`. libpq-based tools read `PGPASSWORD` natively, so `psql` and `psycopg` need no credential on the command line.
+- Masking matches exact values only (not encoded or transformed forms). With the `direct` driver the agent runs as the daemon user and could read the file itself; with `bwrap`, `/etc/varco` is not mounted in the sandbox. Treat this as protection against accidental disclosure, and keep network/DB-account scoping as the real boundary.
+
+### 4.2. `bwrap` sandbox filesystem
+
+`/usr`, `/bin`, `/sbin`, `/lib*` are mounted read-only, the workspace is mounted read-write at `/workspace` (`HOME` and the requested `cwd` map to it), and `/tmp` is a private tmpfs. A fixed allowlist of `/etc` entries is mounted read-only so DNS, TLS trust, user lookups, and ODBC/FreeTDS drivers work: `resolv.conf`, `hosts`, `nsswitch.conf`, `ssl`, `ca-certificates`, `pki`, `odbc*.ini`, `freetds`, `passwd`, `group`, `localtime`, `alternatives`, `ld.so.cache`. The rest of `/etc` (including `/etc/varco`) is not visible.
 
 ---
 

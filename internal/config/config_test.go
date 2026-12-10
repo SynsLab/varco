@@ -140,3 +140,85 @@ func TestLoadNonExistentAndReadError(t *testing.T) {
 		t.Fatal("expected validation error for invalid VARCO_MODE")
 	}
 }
+
+func TestSecretsFileConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "varco.yaml")
+
+	cfg := config.Default()
+	cfg.SecretsFile = "/etc/varco/secrets.env"
+	if err := config.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SecretsFile != "/etc/varco/secrets.env" {
+		t.Fatalf("secrets_file not round-tripped: %q", got.SecretsFile)
+	}
+
+	// Not written when unset.
+	cfg.SecretsFile = ""
+	if err := config.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	if strings.Contains(string(raw), "secrets_file") {
+		t.Fatalf("secrets_file should be omitted when empty:\n%s", raw)
+	}
+
+	// Env override.
+	t.Setenv("VARCO_SECRETS_FILE", "/run/secrets/varco.env")
+	got, err = config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SecretsFile != "/run/secrets/varco.env" {
+		t.Fatalf("env override ignored: %q", got.SecretsFile)
+	}
+}
+
+func TestTunnelConfigRoundTripAndEnv(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "varco.yaml")
+	cfg := config.Default()
+	cfg.Mode = "tunnel"
+	cfg.Tunnel.Command = "cloudflared"
+	cfg.Tunnel.Args = []string{"tunnel", "--url", "http://127.0.0.1:8443"}
+	if err := config.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tunnel.Command != "cloudflared" || strings.Join(got.Tunnel.Args, "|") != "tunnel|--url|http://127.0.0.1:8443" {
+		t.Fatalf("tunnel not round-tripped: %+v", got.Tunnel)
+	}
+
+	// Hand-written YAML: unquoted, single-quoted, empty list; and following sections still parse.
+	if err := os.WriteFile(path, []byte("mode: tunnel\ntunnel:\n  command: frpc\n  args: [-c, '/etc/frp.ini']\nsandbox:\n  driver: bwrap\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tunnel.Command != "frpc" || strings.Join(got.Tunnel.Args, "|") != "-c|/etc/frp.ini" || got.Sandbox.Driver != "bwrap" {
+		t.Fatalf("unexpected parse: %+v", got)
+	}
+
+	if err := os.WriteFile(path, []byte("tunnel:\n  command: x\n  args: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = config.Load(path)
+	if len(got.Tunnel.Args) != 0 {
+		t.Fatalf("empty list must parse to no args: %v", got.Tunnel.Args)
+	}
+
+	t.Setenv("VARCO_TUNNEL_COMMAND", "ngrok")
+	got, _ = config.Load(path)
+	if got.Tunnel.Command != "ngrok" {
+		t.Fatalf("env override ignored: %q", got.Tunnel.Command)
+	}
+}

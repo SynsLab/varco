@@ -1,4 +1,4 @@
-.PHONY: build test test-cover test-race fmt vet clean docker-build
+.PHONY: build test test-cover test-race fmt vet clean docker-build e2e-postgres e2e-bwrap
 
 BIN_DIR ?= bin
 GO ?= go
@@ -30,3 +30,10 @@ clean:
 
 docker-build:
 	docker build -f deploy/docker/Dockerfile -t varco:dev .
+
+# End-to-end checks (require docker): DB -> exec/python -> file download, with secrets injection.
+e2e-postgres:
+	./scripts/e2e-postgres.sh
+
+e2e-bwrap:
+	./scripts/e2e-bwrap-docker.sh

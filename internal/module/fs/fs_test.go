@@ -378,3 +378,35 @@ func TestFSUploadDownload(t *testing.T) {
 		t.Fatal("expected MCP fs_download missing-file error")
 	}
 }
+
+// A file larger than the historical 5 MiB cap must round-trip with default limits.
+func TestFSLargeFileWithDefaultPolicy(t *testing.T) {
+	ws := t.TempDir()
+	mod := fsmod.New(ws, policy.Default(), audit.NewLogger(t.TempDir()))
+	mux := http.NewServeMux()
+	mod.RegisterRoutes(mux)
+
+	content := bytes.Repeat([]byte{0x00, 0xde, 0xad, 0xbe, 0xef, 0x25, 0x50, 0x44}, 1<<20) // 8 MiB
+	body, _ := json.Marshal(map[string]any{
+		"path": "big.pdf", "content_b64": base64.StdEncoding.EncodeToString(content),
+	})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/fs/upload", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("8 MiB upload rejected: %d %.200s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/fs/download", bytes.NewBufferString(`{"path":"big.pdf"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("download failed: %d %.200s", rec.Code, rec.Body.String())
+	}
+	var out fsmod.DownloadResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	got, err := base64.StdEncoding.DecodeString(out.Content)
+	if err != nil || !bytes.Equal(got, content) || out.Truncated || out.Size != int64(len(content)) {
+		t.Fatalf("large file round-trip failed: err=%v truncated=%v size=%d", err, out.Truncated, out.Size)
+	}
+}

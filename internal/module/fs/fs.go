@@ -7,8 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -77,11 +80,17 @@ type UploadResponse struct {
 type DownloadRequest struct {
 	Path     string `json:"path"`
 	MaxBytes int64  `json:"max_bytes,omitempty"`
+	// IncludeContent controls whether the base64 payload is returned. When omitted it
+	// defaults to true on HTTP (backward compatible) and false for the MCP tool, so an LLM
+	// agent never pulls a large binary into its context by accident.
+	IncludeContent *bool `json:"include_content,omitempty"`
 }
 
+// DownloadResponse always carries file metadata; Content is set only when requested.
+// Size and SHA256 always describe the full file, even when the payload is truncated.
 type DownloadResponse struct {
 	Path      string `json:"path"`
-	Content   string `json:"content_b64"`
+	Content   string `json:"content_b64,omitempty"`
 	Size      int64  `json:"size"`
 	SHA256    string `json:"sha256"`
 	Truncated bool   `json:"truncated"`
@@ -110,6 +119,7 @@ func (m *Module) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/fs/list", m.handleList)
 	mux.HandleFunc("POST /v1/fs/upload", m.handleUpload)
 	mux.HandleFunc("POST /v1/fs/download", m.handleDownload)
+	mux.HandleFunc("GET /v1/fs/raw", m.handleRaw)
 }
 
 func (m *Module) MCPTools() []module.MCPTool {
@@ -193,12 +203,13 @@ func (m *Module) MCPTools() []module.MCPTool {
 		},
 		{
 			Name:        "fs_download",
-			Description: "Download a file from the confined workspace as base64 with SHA-256 integrity.",
+			Description: "Get a workspace file's size and SHA-256. Returns base64 content only when include_content is true (avoid for large or binary files: it fills your context).",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":      map[string]any{"type": "string"},
-					"max_bytes": map[string]any{"type": "integer"},
+					"path":            map[string]any{"type": "string"},
+					"max_bytes":       map[string]any{"type": "integer", "description": "Cap on returned content bytes (include_content only)"},
+					"include_content": map[string]any{"type": "boolean", "description": "Return the base64 file content (default false)"},
 				},
 				"required": []string{"path"},
 			},
@@ -207,7 +218,7 @@ func (m *Module) MCPTools() []module.MCPTool {
 				if err := json.Unmarshal(raw, &req); err != nil {
 					return nil, err
 				}
-				return m.downloadFile(req)
+				return m.downloadFile(req, false)
 			},
 		},
 	}
@@ -228,7 +239,7 @@ func (m *Module) handleWrite(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	limit := m.policy.FS.MaxFileBytes + 65536
 	if limit <= 65536 {
-		limit = 6 << 20
+		limit = 101 << 20
 	}
 	var req WriteRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(&req); err != nil {
@@ -254,7 +265,7 @@ func (m *Module) handleUpload(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	limit := m.policy.FS.MaxFileBytes
 	if limit <= 0 {
-		limit = 5 << 20
+		limit = 100 << 20
 	}
 	// Base64 inflates content by ~4/3; allow headroom for JSON overhead.
 	limit = limit + limit/3 + 65536
@@ -274,7 +285,7 @@ func (m *Module) handleDownload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
 		return
 	}
-	res, err := m.downloadFile(req)
+	res, err := m.downloadFile(req, true)
 	m.respond(w, r, start, "fs_download", req.Path, res, err)
 }
 
@@ -436,37 +447,118 @@ func (m *Module) uploadFile(req UploadRequest) (UploadResponse, error) {
 	}, nil
 }
 
-func (m *Module) downloadFile(req DownloadRequest) (DownloadResponse, error) {
-	if err := m.policy.AllowPath(req.Path); err != nil {
-		return DownloadResponse{}, err
-	}
-	target, err := sandbox.ResolveWorkspacePath(m.workspace, req.Path)
+func (m *Module) downloadFile(req DownloadRequest, defaultInclude bool) (DownloadResponse, error) {
+	f, size, err := m.openRegular(req.Path)
 	if err != nil {
 		return DownloadResponse{}, err
 	}
-	data, err := os.ReadFile(target)
-	if err != nil {
+	defer func() { _ = f.Close() }()
+
+	// Hash the full file by streaming: no memory cost, and the digest always matches
+	// the file on disk even when the returned payload is truncated.
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
 		return DownloadResponse{}, fmt.Errorf("read file: %w", err)
 	}
-	size := int64(len(data))
+	res := DownloadResponse{
+		Path:   req.Path,
+		Size:   size,
+		SHA256: hex.EncodeToString(h.Sum(nil)),
+	}
+
+	include := defaultInclude
+	if req.IncludeContent != nil {
+		include = *req.IncludeContent
+	}
+	if !include {
+		return res, nil
+	}
+
 	maxBytes := req.MaxBytes
 	if maxBytes <= 0 || (m.policy.FS.MaxFileBytes > 0 && maxBytes > m.policy.FS.MaxFileBytes) {
 		maxBytes = m.policy.FS.MaxFileBytes
 	}
-	truncated := false
+	want := size
 	if maxBytes > 0 && size > maxBytes {
-		data = data[:maxBytes]
-		truncated = true
+		want = maxBytes
+		res.Truncated = true
 	}
-	// SHA-256 covers the full file, not the truncated payload.
-	sum := sha256.Sum256(data)
-	return DownloadResponse{
-		Path:      req.Path,
-		Content:   base64.StdEncoding.EncodeToString(data),
-		Size:      size,
-		SHA256:    hex.EncodeToString(sum[:]),
-		Truncated: truncated,
-	}, nil
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return DownloadResponse{}, fmt.Errorf("read file: %w", err)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, want))
+	if err != nil {
+		return DownloadResponse{}, fmt.Errorf("read file: %w", err)
+	}
+	res.Content = base64.StdEncoding.EncodeToString(data)
+	return res, nil
+}
+
+// openRegular applies path policy, resolves the workspace path and opens a regular file.
+func (m *Module) openRegular(rel string) (*os.File, int64, error) {
+	if err := m.policy.AllowPath(rel); err != nil {
+		return nil, 0, err
+	}
+	target, err := sandbox.ResolveWorkspacePath(m.workspace, rel)
+	if err != nil {
+		return nil, 0, err
+	}
+	f, err := os.Open(target)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read file: %w", err)
+	}
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("read file: %w", err)
+	}
+	if !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("%q is not a regular file", rel)
+	}
+	return f, st.Size(), nil
+}
+
+// handleRaw streams a workspace file as application/octet-stream without base64 or buffering.
+// It supports HTTP Range requests (resumable downloads) and is capped by fs.max_stream_bytes.
+func (m *Module) handleRaw(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	rel := r.URL.Query().Get("path")
+	deny := func(status int, err error) {
+		m.audit.Log(audit.Event{
+			RemoteAddr: r.RemoteAddr, Method: r.Method, Path: r.URL.Path,
+			Action: "fs_raw", Target: rel, Decision: "deny", Status: status,
+			DurationMs: time.Since(start).Milliseconds(), Error: err.Error(),
+		})
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+	}
+	if rel == "" {
+		deny(http.StatusBadRequest, errors.New("path query parameter is required"))
+		return
+	}
+	f, size, err := m.openRegular(rel)
+	if err != nil {
+		status := http.StatusForbidden
+		if errors.Is(err, os.ErrNotExist) {
+			status = http.StatusNotFound
+		}
+		deny(status, err)
+		return
+	}
+	defer func() { _ = f.Close() }()
+	if limit := m.policy.FS.MaxStreamBytes; limit > 0 && size > limit {
+		deny(http.StatusForbidden, fmt.Errorf("file exceeds max_stream_bytes (%d)", limit))
+		return
+	}
+	st, _ := f.Stat()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(rel)}))
+	http.ServeContent(w, r, "", st.ModTime(), f)
+	m.audit.Log(audit.Event{
+		RemoteAddr: r.RemoteAddr, Method: r.Method, Path: r.URL.Path,
+		Action: "fs_raw", Target: rel, Decision: "allow", Status: http.StatusOK,
+		DurationMs: time.Since(start).Milliseconds(),
+	})
 }
 
 // checkWorkspaceQuota verifies that adding delta bytes keeps the workspace under max_workspace_bytes.

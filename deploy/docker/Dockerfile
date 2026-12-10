@@ -10,7 +10,13 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/varco .
 
 FROM alpine:3.25
 
-RUN apk add --no-cache ca-certificates bubblewrap \
+# EXTRA_APK adds tooling agents commonly need (system packages cannot be installed at
+# runtime: the rootfs is read-only for the agent). Example "full" profile:
+#   docker build -f deploy/docker/Dockerfile \
+#     --build-arg EXTRA_APK="python3 py3-pip curl git postgresql-client freetds unixodbc" -t varco:full .
+ARG EXTRA_APK=""
+
+RUN apk add --no-cache ca-certificates bubblewrap ${EXTRA_APK} \
     && apk upgrade --no-cache \
     && addgroup -S varco \
     && adduser -S -G varco -H -s /sbin/nologin varco \

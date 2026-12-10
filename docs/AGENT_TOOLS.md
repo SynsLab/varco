@@ -100,10 +100,22 @@ For NAT'd VMs use `relay` mode (outbound WebSocket to `varco-relay`, zero inboun
 | `fs_write` | `POST /v1/fs/write` | Write a file (optional `create_dirs`) |
 | `fs_list` | `POST /v1/fs/list` | List a directory |
 | `fs_upload` | `POST /v1/fs/upload` | Upload a binary-safe file (base64) into the workspace, with SHA-256 integrity |
-| `fs_download` | `POST /v1/fs/download` | Download a workspace file as base64 with SHA-256 integrity |
+| `fs_download` | `POST /v1/fs/download` | File `size` + `sha256` (full file). Base64 `content_b64` only if `include_content: true` — **off by default for the MCP tool** so large binaries never enter the model context |
+| — (HTTP only) | `GET /v1/fs/raw?path=` | Stream a file as raw bytes (no base64, Range supported, up to `fs.max_stream_bytes`). For connectors/backends, not for LLMs |
 | `net_fetch` | `POST /v1/net/fetch` | Policy-controlled outbound HTTP(S) request (download, scrape, API call) |
 
 All paths are **workspace-relative**. `../` traversal and symlink escapes are blocked server-side by `sandbox.ResolveWorkspacePath`.
+
+### 3.1. Recipe: pull files from a database / internal API
+
+No dedicated SQL or vendor module is needed: the agent writes and runs a script in the workspace.
+
+1. **Operator, once:** put the network path in place on the VM (VPN, firewall rules limited to the DB and API hosts), preinstall system packages (`python3`, `python3-venv`, DB client/driver such as `freetds`/`unixodbc`/`postgresql-client`), and write real secrets to `secrets_file` (e.g. `PGPASSWORD`, `API_TOKEN`). Use a read-only DB account. See SPEC §4.1 and [`CONFIGURATION.md`](CONFIGURATION.md).
+2. **Agent:** `exec python3 -m venv .venv` then `exec .venv/bin/pip install psycopg[binary] requests`; `fs_write` a script that reads credentials from the environment and writes results under the workspace; `exec` it (non-secret settings such as `PGHOST` go in `env`); call `fs_download` (metadata only) to get the path, size and SHA-256 of the result — never pull the content into the model context.
+3. **Connector/backend (not the LLM):** stream the file with `GET /v1/fs/raw?path=...` (no base64, resumable, up to `fs.max_stream_bytes`, 1 GiB by default) and verify the SHA-256.
+4. For recurring jobs, freeze the script on the VM and have the agent call it instead of regenerating SQL each time.
+
+Runnable reference: `make e2e-postgres` (Postgres in docker, 8 MiB `bytea` exported and verified by SHA-256) and `make e2e-bwrap` (same checks inside the `bwrap` sandbox on Linux).
 
 ---
 

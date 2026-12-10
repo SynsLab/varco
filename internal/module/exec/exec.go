@@ -11,6 +11,7 @@ import (
 	"github.com/SynsLab/varco/internal/module"
 	"github.com/SynsLab/varco/internal/policy"
 	"github.com/SynsLab/varco/internal/sandbox"
+	"github.com/SynsLab/varco/internal/secrets"
 )
 
 type Request struct {
@@ -26,6 +27,8 @@ type Module struct {
 	runner sandbox.Runner
 	policy policy.Policy
 	audit  *audit.Logger
+
+	secrets map[string]string
 }
 
 func New(runner sandbox.Runner, pol policy.Policy, aud *audit.Logger) *Module {
@@ -34,6 +37,13 @@ func New(runner sandbox.Runner, pol policy.Policy, aud *audit.Logger) *Module {
 		policy: pol,
 		audit:  aud,
 	}
+}
+
+// WithSecrets configures server-side secrets injected into every command's
+// environment (overriding any caller-supplied value) and masked in its output.
+func (m *Module) WithSecrets(secrets map[string]string) *Module {
+	m.secrets = secrets
+	return m
 }
 
 func (m *Module) Name() string { return "exec" }
@@ -119,14 +129,32 @@ func (m *Module) execute(ctx context.Context, req Request) (sandbox.ExecResult, 
 		timeoutSec = m.policy.Exec.MaxTimeoutSec
 	}
 
-	return m.runner.Run(ctx, sandbox.ExecRequest{
+	res, err := m.runner.Run(ctx, sandbox.ExecRequest{
 		Command:        req.Command,
 		Args:           req.Args,
 		Cwd:            req.Cwd,
-		Env:            req.Env,
+		Env:            m.mergeEnv(req.Env),
 		Timeout:        time.Duration(timeoutSec) * time.Second,
 		MaxOutputBytes: m.policy.Exec.MaxOutputBytes,
 	})
+	res.Stdout = secrets.Redact(res.Stdout, m.secrets)
+	res.Stderr = secrets.Redact(res.Stderr, m.secrets)
+	return res, err
+}
+
+// mergeEnv returns the caller env with server-side secrets layered on top.
+func (m *Module) mergeEnv(env map[string]string) map[string]string {
+	if len(m.secrets) == 0 {
+		return env
+	}
+	merged := make(map[string]string, len(env)+len(m.secrets))
+	for k, v := range env {
+		merged[k] = v
+	}
+	for k, v := range m.secrets {
+		merged[k] = v
+	}
+	return merged
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -12,6 +12,8 @@ services:
             VARCO_LISTEN: "0.0.0.0:8443"
             VARCO_SANDBOX_DRIVER: "${VARCO_SANDBOX_DRIVER:-direct}"
             VARCO_RELAY_URL: "${VARCO_RELAY_URL:-}"
+            # Optional dotenv file (inside the varco_config volume) injected into every exec call.
+            VARCO_SECRETS_FILE: "${VARCO_SECRETS_FILE:-}"
         volumes:
             - varco_config:/etc/varco
             - varco_state:/var/lib/varco

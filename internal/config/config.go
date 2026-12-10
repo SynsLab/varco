@@ -20,15 +20,18 @@ const (
 
 // Config holds runtime configuration for the varco daemon.
 type Config struct {
-	Mode      string        `yaml:"mode" json:"mode"`
-	Listen    string        `yaml:"listen" json:"listen"`
-	Workspace string        `yaml:"workspace" json:"workspace"`
-	StateDir  string        `yaml:"state_dir" json:"state_dir"`
-	Policy    string        `yaml:"policy_path" json:"policy_path"`
-	TLS       TLSConfig     `yaml:"tls" json:"tls"`
-	Relay     RelayConfig   `yaml:"relay" json:"relay"`
-	Tunnel    TunnelConfig  `yaml:"tunnel" json:"tunnel"`
-	Sandbox   SandboxConfig `yaml:"sandbox" json:"sandbox"`
+	Mode      string `yaml:"mode" json:"mode"`
+	Listen    string `yaml:"listen" json:"listen"`
+	Workspace string `yaml:"workspace" json:"workspace"`
+	StateDir  string `yaml:"state_dir" json:"state_dir"`
+	Policy    string `yaml:"policy_path" json:"policy_path"`
+	// SecretsFile is an optional dotenv-style file whose KEY=VALUE pairs are injected
+	// into every exec call and masked in output (see internal/secrets).
+	SecretsFile string        `yaml:"secrets_file" json:"secrets_file"`
+	TLS         TLSConfig     `yaml:"tls" json:"tls"`
+	Relay       RelayConfig   `yaml:"relay" json:"relay"`
+	Tunnel      TunnelConfig  `yaml:"tunnel" json:"tunnel"`
+	Sandbox     SandboxConfig `yaml:"sandbox" json:"sandbox"`
 }
 
 type TLSConfig struct {
@@ -103,6 +106,17 @@ func Save(path string, cfg Config) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
+	secretsLine := ""
+	if cfg.SecretsFile != "" {
+		secretsLine = "secrets_file: " + cfg.SecretsFile + "\n"
+	}
+	tunnelBlock := ""
+	if cfg.Tunnel.Command != "" {
+		tunnelBlock = "tunnel:\n  command: " + cfg.Tunnel.Command + "\n"
+		if len(cfg.Tunnel.Args) > 0 {
+			tunnelBlock += "  args: " + formatInlineList(cfg.Tunnel.Args) + "\n"
+		}
+	}
 	content := fmt.Sprintf(`mode: %s
 listen: %s
 workspace: %s
@@ -117,7 +131,7 @@ relay:
   agent_id: %s
 sandbox:
   driver: %s
-`,
+%s%s`,
 		cfg.Mode,
 		cfg.Listen,
 		cfg.Workspace,
@@ -129,6 +143,8 @@ sandbox:
 		cfg.Relay.URL,
 		cfg.Relay.AgentID,
 		cfg.Sandbox.Driver,
+		tunnelBlock,
+		secretsLine,
 	)
 	return os.WriteFile(path, []byte(content), 0o600)
 }
@@ -154,6 +170,12 @@ func (c Config) Validate() error {
 }
 
 func applyEnv(cfg *Config) {
+	if v := os.Getenv("VARCO_SECRETS_FILE"); v != "" {
+		cfg.SecretsFile = v
+	}
+	if v := os.Getenv("VARCO_TUNNEL_COMMAND"); v != "" {
+		cfg.Tunnel.Command = v
+	}
 	if v := os.Getenv("VARCO_MODE"); v != "" {
 		cfg.Mode = v
 	}
@@ -225,6 +247,8 @@ func parseSimpleYAML(raw string, cfg *Config) {
 				cfg.StateDir = val
 			case "policy_path":
 				cfg.Policy = val
+			case "secrets_file":
+				cfg.SecretsFile = val
 			}
 		case "tls":
 			switch key {
@@ -242,10 +266,40 @@ func parseSimpleYAML(raw string, cfg *Config) {
 			case "agent_id":
 				cfg.Relay.AgentID = val
 			}
+		case "tunnel":
+			switch key {
+			case "command":
+				cfg.Tunnel.Command = val
+			case "args":
+				cfg.Tunnel.Args = parseInlineList(val)
+			}
 		case "sandbox":
 			if key == "driver" {
 				cfg.Sandbox.Driver = val
 			}
 		}
 	}
+}
+
+// parseInlineList parses `[a, "b c", 'd']` into its items; an empty or "[]" value yields nil.
+// Items are split on commas (commas inside an item are not supported).
+func parseInlineList(val string) []string {
+	val = strings.TrimSpace(val)
+	val = strings.TrimSuffix(strings.TrimPrefix(val, "["), "]")
+	var out []string
+	for _, item := range strings.Split(val, ",") {
+		item = strings.Trim(strings.TrimSpace(item), `"'`)
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func formatInlineList(items []string) string {
+	quoted := make([]string, len(items))
+	for i, it := range items {
+		quoted[i] = `"` + it + `"`
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
 }

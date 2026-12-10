@@ -21,6 +21,7 @@ import (
 	netmod "github.com/SynsLab/varco/internal/module/net"
 	"github.com/SynsLab/varco/internal/policy"
 	"github.com/SynsLab/varco/internal/sandbox"
+	"github.com/SynsLab/varco/internal/secrets"
 	"github.com/SynsLab/varco/internal/transport"
 )
 
@@ -258,11 +259,16 @@ func buildRuntime(cfgPath string) (config.Config, *module.Registry, *auth.KeySto
 		return cfg, nil, nil, err
 	}
 
+	secretVals, err := secrets.Load(cfg.SecretsFile)
+	if err != nil {
+		return cfg, nil, nil, err
+	}
+
 	aud := audit.NewLogger(cfg.StateDir)
 	ks := auth.NewKeyStore(cfg.StateDir)
 
 	reg := module.NewRegistry(
-		execmod.New(runner, pol, aud),
+		execmod.New(runner, pol, aud).WithSecrets(secretVals),
 		fsmod.New(cfg.Workspace, pol, aud),
 		netmod.New(cfg.Workspace, pol, aud),
 	)

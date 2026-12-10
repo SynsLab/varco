@@ -215,3 +215,68 @@ func TestIsPrivateOrReservedIP(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultLimitsAllowLargeFiles(t *testing.T) {
+	const mib = 1024 * 1024
+	d := policy.Default()
+	if d.FS.MaxFileBytes < 100*mib {
+		t.Fatalf("max_file_bytes default too small: %d", d.FS.MaxFileBytes)
+	}
+	if d.FS.MaxWorkspaceBytes < 2048*mib {
+		t.Fatalf("max_workspace_bytes default too small: %d", d.FS.MaxWorkspaceBytes)
+	}
+	if d.Network.MaxResponseBytes < 100*mib {
+		t.Fatalf("max_response_bytes default too small: %d", d.Network.MaxResponseBytes)
+	}
+	if d.FS.MaxStreamBytes < 1024*mib {
+		t.Fatalf("max_stream_bytes default too small: %d", d.FS.MaxStreamBytes)
+	}
+	if d.Exec.MaxTimeoutSec < 300 {
+		t.Fatalf("exec max_timeout_sec default too small: %d", d.Exec.MaxTimeoutSec)
+	}
+
+	// The generated policy.yaml must agree with the in-code defaults.
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	if err := os.WriteFile(path, []byte(policy.DefaultYAML()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := policy.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.FS.MaxFileBytes != d.FS.MaxFileBytes || loaded.FS.MaxWorkspaceBytes != d.FS.MaxWorkspaceBytes || loaded.FS.MaxStreamBytes != d.FS.MaxStreamBytes || loaded.Exec.MaxTimeoutSec != d.Exec.MaxTimeoutSec ||
+		loaded.Network.MaxResponseBytes != d.Network.MaxResponseBytes {
+		t.Fatalf("DefaultYAML drifted from Default(): %+v vs %+v", loaded, d)
+	}
+}
+
+func TestPolicyInlineCommentsAndListReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	yaml := `exec:
+  deny_commands:     # replaces the built-in deny list
+    - shutdown       # only this one now
+  max_timeout_sec: 600 # seconds
+fs:
+  max_file_bytes: 2147483648 # 2 GiB
+  max_stream_bytes: 4294967296 # 4 GiB
+network:
+  allow_domains:
+    - "*.dms.example.com"  # client DMS
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := policy.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Exec.DenyCommands) != 1 || p.Exec.DenyCommands[0] != "shutdown" {
+		t.Fatalf("deny_commands not replaced cleanly: %v", p.Exec.DenyCommands)
+	}
+	if p.Exec.MaxTimeoutSec != 600 || p.FS.MaxFileBytes != 2147483648 || p.FS.MaxStreamBytes != 4294967296 {
+		t.Fatalf("inline comments broke numeric parsing: %+v %+v", p.Exec, p.FS)
+	}
+	if len(p.Network.AllowDomains) != 1 || p.Network.AllowDomains[0] != "*.dms.example.com" {
+		t.Fatalf("allow_domains: %v", p.Network.AllowDomains)
+	}
+}
