@@ -47,6 +47,12 @@ archives:
 
 checksum:
   name_template: "checksums.txt"
+  extra_files:
+    - glob: connectors/sql_dbapi.py
+
+release:
+  extra_files:
+    - glob: connectors/sql_dbapi.py
 
 changelog:
   sort: asc

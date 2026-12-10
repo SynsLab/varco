@@ -3,6 +3,7 @@ package ws
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
@@ -16,6 +17,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 )
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -105,7 +107,7 @@ func Dial(rawURL string, headers http.Header) (*Conn, error) {
 		}
 	}
 
-	netConn, err := net.Dial("tcp", host)
+	netConn, err := (&net.Dialer{Timeout: 30 * time.Second}).DialContext(context.Background(), "tcp", host)
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w", host, err)
 	}

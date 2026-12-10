@@ -1,8 +1,13 @@
 services:
     varco:
+        # Default: published image (VARCO_VERSION=1.2.3 to pin). `docker compose build` builds locally.
+        image: "ghcr.io/synslab/varco:${VARCO_VERSION:-latest}"
         build:
             context: ../..
             dockerfile: deploy/docker/Dockerfile
+            args:
+                EXTRA_APK: "${EXTRA_APK:-}"
+                PIP_PACKAGES: "${PIP_PACKAGES:-}"
         container_name: varco
         restart: unless-stopped
         ports:
@@ -12,6 +17,8 @@ services:
             VARCO_LISTEN: "0.0.0.0:8443"
             VARCO_SANDBOX_DRIVER: "${VARCO_SANDBOX_DRIVER:-direct}"
             VARCO_RELAY_URL: "${VARCO_RELAY_URL:-}"
+            # Optional dotenv file (inside the varco_config volume) injected into every exec call.
+            VARCO_SECRETS_FILE: "${VARCO_SECRETS_FILE:-}"
         volumes:
             - varco_config:/etc/varco
             - varco_state:/var/lib/varco

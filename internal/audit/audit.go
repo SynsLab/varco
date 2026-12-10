@@ -36,6 +36,11 @@ func NewLogger(stateDir string) *Logger {
 	}
 }
 
+// Path returns the audit log file path.
+func (l *Logger) Path() string {
+	return l.path
+}
+
 // Log writes an Event as one JSON line.
 func (l *Logger) Log(ev Event) {
 	if l == nil {

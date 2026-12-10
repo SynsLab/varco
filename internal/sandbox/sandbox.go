@@ -123,7 +123,11 @@ func (r *DirectRunner) Run(ctx context.Context, req ExecRequest) (ExecResult, er
 
 	cmd := exec.CommandContext(runCtx, req.Command, req.Args...)
 	cmd.Dir = workDir
-	cmd.Env = sanitizedEnv(workDir, req.Env)
+	home, err := ResolveWorkspacePath(r.workspace, "")
+	if err != nil {
+		return ExecResult{}, err
+	}
+	cmd.Env = sanitizedEnv(home, workDir, req.Env)
 
 	return runAndCapture(runCtx, cmd, req.MaxOutputBytes)
 }
@@ -147,36 +151,91 @@ func (r *BwrapRunner) Run(ctx context.Context, req ExecRequest) (ExecResult, err
 		defer cancel()
 	}
 
-	bwrapArgs := []string{
-		"--ro-bind", "/usr", "/usr",
-		"--ro-bind", "/bin", "/bin",
-		"--ro-bind-try", "/lib", "/lib",
-		"--ro-bind-try", "/lib64", "/lib64",
-		"--proc", "/proc",
-		"--dev", "/dev",
-		"--tmpfs", "/tmp",
-		"--bind", r.workspace, "/workspace",
-		"--chdir", "/workspace",
-		"--unshare-pid",
-		"--die-with-parent",
+	sandboxCwd, err := r.sandboxCwd(workDir)
+	if err != nil {
+		return ExecResult{}, err
 	}
-	if r.unshareNet {
-		bwrapArgs = append(bwrapArgs, "--unshare-net")
-	}
-	bwrapArgs = append(bwrapArgs, req.Command)
-	bwrapArgs = append(bwrapArgs, req.Args...)
+	bwrapArgs := r.buildArgs(sandboxCwd, req)
 
 	cmd := exec.CommandContext(runCtx, "bwrap", bwrapArgs...)
-	cmd.Env = sanitizedEnv(workDir, req.Env)
+	cmd.Env = sanitizedEnv(sandboxWorkspace, sandboxCwd, req.Env)
 
 	return runAndCapture(runCtx, cmd, req.MaxOutputBytes)
 }
 
-func sanitizedEnv(workDir string, extra map[string]string) []string {
+// sandboxWorkspace is where the workspace is mounted inside the bwrap namespace.
+const sandboxWorkspace = "/workspace"
+
+// bwrapEtcFiles lists the host /etc entries exposed read-only inside the sandbox.
+// They give commands working DNS, TLS trust, user lookups and common database
+// driver configuration (ODBC, FreeTDS) without exposing /etc/varco or other secrets.
+var bwrapEtcFiles = []string{
+	"/etc/resolv.conf",
+	"/etc/hosts",
+	"/etc/nsswitch.conf",
+	"/etc/host.conf",
+	"/etc/gai.conf",
+	"/etc/localtime",
+	"/etc/passwd",
+	"/etc/group",
+	"/etc/ld.so.cache",
+	"/etc/alternatives",
+	"/etc/ssl",
+	"/etc/ca-certificates",
+	"/etc/pki",
+	"/etc/odbcinst.ini",
+	"/etc/odbc.ini",
+	"/etc/freetds",
+}
+
+// sandboxCwd maps a resolved host working directory to its path inside the sandbox.
+func (r *BwrapRunner) sandboxCwd(workDir string) (string, error) {
+	realWS, err := filepath.EvalSymlinks(r.workspace)
+	if err != nil {
+		realWS = r.workspace
+	}
+	rel, err := filepath.Rel(realWS, workDir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errors.New("path escapes workspace")
+	}
+	if rel == "." {
+		return sandboxWorkspace, nil
+	}
+	return sandboxWorkspace + "/" + filepath.ToSlash(rel), nil
+}
+
+func (r *BwrapRunner) buildArgs(sandboxCwd string, req ExecRequest) []string {
+	args := []string{
+		"--ro-bind", "/usr", "/usr",
+		"--ro-bind", "/bin", "/bin",
+		"--ro-bind-try", "/sbin", "/sbin",
+		"--ro-bind-try", "/lib", "/lib",
+		"--ro-bind-try", "/lib64", "/lib64",
+	}
+	for _, f := range bwrapEtcFiles {
+		args = append(args, "--ro-bind-try", f, f)
+	}
+	args = append(args,
+		"--proc", "/proc",
+		"--dev", "/dev",
+		"--tmpfs", "/tmp",
+		"--bind", r.workspace, sandboxWorkspace,
+		"--chdir", sandboxCwd,
+		"--unshare-pid",
+		"--die-with-parent",
+	)
+	if r.unshareNet {
+		args = append(args, "--unshare-net")
+	}
+	args = append(args, req.Command)
+	return append(args, req.Args...)
+}
+
+func sanitizedEnv(home, pwd string, extra map[string]string) []string {
 	env := []string{
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"HOME=" + workDir,
-		"PWD=" + workDir,
+		"HOME=" + home,
+		"PWD=" + pwd,
 		"LANG=C.UTF-8",
 	}
 	for k, v := range extra {
@@ -242,4 +301,21 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 
 func (b *limitedBuffer) String() string {
 	return b.buf.String()
+}
+
+// WorkspaceUsage returns the total size in bytes of regular files under workspace.
+func WorkspaceUsage(workspace string) (int64, error) {
+	var used int64
+	err := filepath.WalkDir(workspace, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			if info, err := d.Info(); err == nil {
+				used += info.Size()
+			}
+		}
+		return nil
+	})
+	return used, err
 }

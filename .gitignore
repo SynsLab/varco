@@ -1,2 +1,6 @@
 .env.test
 bin
+
+# Python
+__pycache__/
+*.pyc

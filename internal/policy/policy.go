@@ -28,9 +28,12 @@ type ExecPolicy struct {
 }
 
 type FSPolicy struct {
-	AllowPaths   []string `yaml:"allow_paths"`
-	DenyPaths    []string `yaml:"deny_paths"`
-	MaxFileBytes int64    `yaml:"max_file_bytes"`
+	AllowPaths        []string `yaml:"allow_paths"`
+	DenyPaths         []string `yaml:"deny_paths"`
+	MaxFileBytes      int64    `yaml:"max_file_bytes"`
+	MaxWorkspaceBytes int64    `yaml:"max_workspace_bytes"`
+	// MaxStreamBytes caps the size of a file served by GET /v1/fs/raw (streamed, never buffered).
+	MaxStreamBytes int64 `yaml:"max_stream_bytes"`
 }
 
 type NetworkPolicy struct {
@@ -48,18 +51,20 @@ func Default() Policy {
 		Exec: ExecPolicy{
 			DefaultAllow:   true,
 			DenyCommands:   []string{"rm", "shutdown", "reboot", "mkfs", "dd", "poweroff", "halt"},
-			MaxTimeoutSec:  120,
+			MaxTimeoutSec:  300,
 			MaxOutputBytes: 1024 * 1024, // 1 MiB
 		},
 		FS: FSPolicy{
-			AllowPaths:   []string{"."},
-			DenyPaths:    []string{".git/hooks", ".env"},
-			MaxFileBytes: 5 * 1024 * 1024, // 5 MiB
+			AllowPaths:        []string{"."},
+			DenyPaths:         []string{".git/hooks", ".env"},
+			MaxFileBytes:      100 * 1024 * 1024,      // 100 MiB
+			MaxWorkspaceBytes: 2 * 1024 * 1024 * 1024, // 2 GiB
+			MaxStreamBytes:    1024 * 1024 * 1024,     // 1 GiB
 		},
 		Network: NetworkPolicy{
 			Enabled:          true,
 			BlockPrivateIPs:  true,
-			MaxResponseBytes: 5 * 1024 * 1024, // 5 MiB
+			MaxResponseBytes: 100 * 1024 * 1024, // 100 MiB
 			MaxTimeoutSec:    30,
 		},
 	}
@@ -78,7 +83,7 @@ func DefaultYAML() string {
     - dd
     - poweroff
     - halt
-  max_timeout_sec: 120
+  max_timeout_sec: 300
   max_output_bytes: 1048576
 
 fs:
@@ -87,14 +92,16 @@ fs:
   deny_paths:
     - ".git/hooks"
     - ".env"
-  max_file_bytes: 5242880
+  max_file_bytes: 104857600
+  max_workspace_bytes: 2147483648
+  max_stream_bytes: 1073741824
 
 network:
   enabled: true
   allow_domains: []
   deny_domains: []
   block_private_ips: true
-  max_response_bytes: 5242880
+  max_response_bytes: 104857600
   max_timeout_sec: 30
 `
 }
@@ -248,6 +255,9 @@ func parsePolicyYAML(raw string, p *Policy) {
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
+		if idx := strings.Index(trimmed, " #"); idx != -1 {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
 		if strings.HasPrefix(trimmed, "- ") && listKey != "" {
 			item := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")), `"'`)
 			switch section + "." + listKey {
@@ -317,9 +327,18 @@ func parsePolicyYAML(raw string, p *Policy) {
 				}
 			}
 		case "fs":
-			if key == "max_file_bytes" {
+			switch key {
+			case "max_file_bytes":
 				if n, err := strconv.ParseInt(val, 10, 64); err == nil && n > 0 {
 					p.FS.MaxFileBytes = n
+				}
+			case "max_workspace_bytes":
+				if n, err := strconv.ParseInt(val, 10, 64); err == nil && n > 0 {
+					p.FS.MaxWorkspaceBytes = n
+				}
+			case "max_stream_bytes":
+				if n, err := strconv.ParseInt(val, 10, 64); err == nil && n > 0 {
+					p.FS.MaxStreamBytes = n
 				}
 			}
 		case "network":

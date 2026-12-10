@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/SynsLab/varco/internal/audit"
 	"github.com/SynsLab/varco/internal/module"
 	"github.com/SynsLab/varco/internal/policy"
 	"github.com/SynsLab/varco/internal/sandbox"
+	"github.com/SynsLab/varco/internal/secrets"
 )
 
 type Request struct {
@@ -26,6 +28,8 @@ type Module struct {
 	runner sandbox.Runner
 	policy policy.Policy
 	audit  *audit.Logger
+
+	secrets func() map[string]string
 }
 
 func New(runner sandbox.Runner, pol policy.Policy, aud *audit.Logger) *Module {
@@ -34,6 +38,19 @@ func New(runner sandbox.Runner, pol policy.Policy, aud *audit.Logger) *Module {
 		policy: pol,
 		audit:  aud,
 	}
+}
+
+// WithSecrets configures server-side secrets injected into every command's
+// environment (overriding any caller-supplied value) and masked in its output.
+func (m *Module) WithSecrets(secrets map[string]string) *Module {
+	return m.WithSecretSource(func() map[string]string { return secrets })
+}
+
+// WithSecretSource is like WithSecrets but re-reads the secrets on every call, so a
+// reloaded secrets file (SIGHUP) applies without restarting the daemon.
+func (m *Module) WithSecretSource(src func() map[string]string) *Module {
+	m.secrets = src
+	return m
 }
 
 func (m *Module) Name() string { return "exec" }
@@ -119,14 +136,62 @@ func (m *Module) execute(ctx context.Context, req Request) (sandbox.ExecResult, 
 		timeoutSec = m.policy.Exec.MaxTimeoutSec
 	}
 
-	return m.runner.Run(ctx, sandbox.ExecRequest{
+	secretVals := m.currentSecrets()
+	res, err := m.runner.Run(ctx, sandbox.ExecRequest{
 		Command:        req.Command,
 		Args:           req.Args,
 		Cwd:            req.Cwd,
-		Env:            req.Env,
+		Env:            mergeEnv(req.Env, secretVals),
 		Timeout:        time.Duration(timeoutSec) * time.Second,
 		MaxOutputBytes: m.policy.Exec.MaxOutputBytes,
 	})
+	res.Stdout = secrets.Redact(res.Stdout, secretVals)
+	res.Stderr = secrets.Redact(res.Stderr, secretVals)
+	return res, err
+}
+
+func (m *Module) currentSecrets() map[string]string {
+	if m.secrets == nil {
+		return nil
+	}
+	return m.secrets()
+}
+
+// mergeEnv returns the caller env with server-side secrets layered on top. When secrets are
+// injected, caller-supplied variables that can hijack a process (PATH, LD_PRELOAD,
+// PYTHONPATH, ...) are dropped: otherwise an agent could inject code into a trusted
+// script that holds credentials.
+func mergeEnv(env, secretVals map[string]string) map[string]string {
+	if len(secretVals) == 0 {
+		return env
+	}
+	merged := make(map[string]string, len(env)+len(secretVals))
+	for k, v := range env {
+		if !hijackableEnv(k) {
+			merged[k] = v
+		}
+	}
+	for k, v := range secretVals {
+		merged[k] = v
+	}
+	return merged
+}
+
+// hijackableEnv reports variables that change how a program loads code or resolves binaries.
+func hijackableEnv(key string) bool {
+	k := strings.ToUpper(key)
+	for _, prefix := range []string{"LD_", "DYLD_", "PERL5", "RUBY", "GIT_SSH", "GIT_EXEC", "GIT_ASKPASS", "BASH_FUNC_"} {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	switch k {
+	case "PATH", "HOME", "PWD", "SHELL", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "PROMPT_COMMAND",
+		"PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "PYTHONEXECUTABLE", "PYTHONINSPECT",
+		"NODE_OPTIONS", "NODE_PATH", "GCONV_PATH", "LOCPATH", "NLSPATH", "MALLOC_CONF", "TMPDIR":
+		return true
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

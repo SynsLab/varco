@@ -155,3 +155,96 @@ func TestNetModuleDisabledAndSSRFBlock(t *testing.T) {
 		t.Fatalf("expected disabled policy error, got %v", err)
 	}
 }
+
+func TestNetFetchInvalidMethodAndScheme(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	ws := t.TempDir()
+	pol := policy.Default()
+	pol.Network.BlockPrivateIPs = false
+	mod := netmod.New(ws, pol, audit.NewLogger(t.TempDir()))
+	tool := mod.MCPTools()[0]
+
+	// Disallowed HTTP method (PATCH is not in the allowed set)
+	if _, err := tool.Handler(context.Background(), json.RawMessage(`{"url":"`+srv.URL+`/x","method":"PATCH"}`)); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("expected method denial, got %v", err)
+	}
+
+	// Unsupported scheme
+	if _, err := tool.Handler(context.Background(), json.RawMessage(`{"url":"ftp://example.com/f"}`)); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("expected scheme denial, got %v", err)
+	}
+
+	// Malformed URL
+	if _, err := tool.Handler(context.Background(), json.RawMessage(`{"url":"://bad"}`)); err == nil {
+		t.Fatal("expected URL parse error")
+	}
+
+	// HEAD request succeeds
+	if _, err := tool.Handler(context.Background(), json.RawMessage(`{"url":"`+srv.URL+`/x","method":"head"}`)); err != nil {
+		t.Fatalf("expected lowercase head to succeed: %v", err)
+	}
+
+	// POST with custom headers and body
+	res, err := tool.Handler(context.Background(), json.RawMessage(`{"url":"`+srv.URL+`/x","method":"POST","headers":{"X-Token":"abc"},"body":"payload"}`))
+	if err != nil {
+		t.Fatalf("expected POST to succeed: %v", err)
+	}
+	if typed, ok := res.(netmod.FetchResponse); !ok || typed.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected POST result: %#v", res)
+	}
+}
+
+func TestNetFetchRedactsSignedURLs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	ws := t.TempDir()
+	stateDir := t.TempDir()
+	pol := policy.Default()
+	pol.Network.BlockPrivateIPs = false
+	aud := audit.NewLogger(stateDir)
+
+	mod := netmod.New(ws, pol, aud)
+	mux := http.NewServeMux()
+	mod.RegisterRoutes(mux)
+
+	signed := srv.URL + "/obj?X-Amz-Signature=SECRETSIGNATURE123&X-Amz-Credential=AKIAIOSFODNN7"
+
+	// 1. Successful fetch: response URL must not contain the signature
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/net/fetch", bytes.NewBufferString(`{"url":"`+signed+`"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fetch failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "SECRETSIGNATURE123") {
+		t.Fatalf("signature leaked in response body: %s", rec.Body.String())
+	}
+
+	// 2. Audit log must not contain the signature
+	auditData, err := os.ReadFile(filepath.Join(stateDir, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	if strings.Contains(string(auditData), "SECRETSIGNATURE123") {
+		t.Fatal("signature leaked into audit log")
+	}
+
+	// 3. Transport error must not contain the signature either
+	polErr := policy.Default()
+	polErr.Network.BlockPrivateIPs = true // blocks the local server IP at dial time
+	modErr := netmod.New(ws, polErr, aud)
+	_, err = modErr.MCPTools()[0].Handler(context.Background(), json.RawMessage(`{"url":"`+signed+`"}`))
+	if err == nil {
+		t.Fatal("expected dial error for blocked private IP")
+	}
+	if strings.Contains(err.Error(), "SECRETSIGNATURE123") {
+		t.Fatalf("signature leaked in error message: %v", err)
+	}
+}
