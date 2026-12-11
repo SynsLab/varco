@@ -31,6 +31,8 @@ driver's own paramstyle.
 
 Safety rails (best effort per engine -- the DATABASE ACCOUNT must still be least-privilege):
   * exactly one statement per call (a second statement is refused);
+  * only statements that start with a read keyword (SELECT, WITH, SHOW, ...) are sent: writes and
+    DDL are refused before they reach the database, whatever its engine;
   * read-only session/transaction where the engine supports it (PostgreSQL, MySQL/MariaDB,
     Oracle, SQLite); SQL Server has no such mode: rely on the account (or ApplicationIntent=ReadOnly);
   * statement timeout where supported; varco additionally kills this process at its own deadline;
@@ -142,6 +144,35 @@ def check_single_statement(sql):
                     seen_semicolon = True
         elif seen_semicolon:
             raise ConnectorError("only one SQL statement per call is allowed")
+
+
+# Statements that cannot change data. Everything else is refused BEFORE it is sent: a read-only
+# transaction is not enough (MySQL lets DDL through it, SQL Server has none at all).
+READ_KEYWORDS = ("SELECT", "WITH", "VALUES", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "TABLE")
+
+
+def first_word(sql):
+    """The first word of SQL code, ignoring leading whitespace and comments ("" if there is none)."""
+    for kind, text in scan_sql(sql):
+        if kind != "code":
+            continue
+        m = re.match(r"\s*([A-Za-z_]+)", text)
+        if m:
+            return m.group(1).upper()
+    return ""
+
+
+def check_read_only_statement(sql, dialect):
+    """Refuse anything that does not start with a read keyword (INSERT, UPDATE, DDL, CALL, ...)."""
+    first = first_word(sql)
+    allowed = first in READ_KEYWORDS or (dialect == "sqlite" and first == "PRAGMA")
+    if not allowed:
+        raise ConnectorError("only SELECT-like read statements are allowed (got %r)" % (first or sql.strip()[:40]))
+
+
+def check_statement(sql, dialect):
+    check_single_statement(sql)
+    check_read_only_statement(sql, dialect)
 
 
 PLACEHOLDER = re.compile(r"\$(\d+)")
@@ -323,7 +354,7 @@ def main(argv):
     except ValueError:
         spec = raw  # a plain connection string
 
-    check_single_statement(query)
+    check_statement(query, dialect)
 
     driver = load_driver(args.driver)
     import time
@@ -340,6 +371,10 @@ def main(argv):
             cur.execute(sql, bound) if bound is not None else cur.execute(sql)
         except Exception as e:  # noqa: BLE001
             raise ConnectorError(str(e))
+        if time.monotonic() > deadline:
+            # Some engines (MySQL: max_execution_time) abort a statement and still return a
+            # partial result without any error: never pass that off as a complete answer.
+            raise ConnectorError("statement timeout: the query statement was interrupted after %gs" % timeout_s)
         if cur.description is None:
             raise ConnectorError("the statement returned no result set (only SELECT-like statements are supported)")
         emit({"columns": [d[0] for d in cur.description]})

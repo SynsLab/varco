@@ -150,6 +150,14 @@ func (m *Module) callHTTP(ctx context.Context, req HTTPRequest) (HTTPResponse, e
 	if err != nil {
 		return HTTPResponse{}, err
 	}
+	hdrVals, err := m.headerCredentials(c)
+	if err != nil {
+		return HTTPResponse{}, err
+	}
+	redact := redactor(secret)
+	if hdrVals != nil {
+		redact = redactValues(hdrVals)
+	}
 	release, err := m.acquire(ctx, c.Name)
 	if err != nil {
 		return HTTPResponse{}, err
@@ -201,7 +209,7 @@ func (m *Module) callHTTP(ctx context.Context, req HTTPRequest) (HTTPResponse, e
 		}
 	}
 	httpReq.Header.Set("User-Agent", "varco-conn")
-	if err := applyAuth(httpReq, c, secret); err != nil {
+	if err := applyAuth(httpReq, c, secret, hdrVals); err != nil {
 		return HTTPResponse{}, err
 	}
 
@@ -212,11 +220,10 @@ func (m *Module) callHTTP(ctx context.Context, req HTTPRequest) (HTTPResponse, e
 	start := time.Now()
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return HTTPResponse{}, fail(http.StatusBadGateway, "request to %q failed: %s", c.Name, redactor(secret)(errString(err)))
+		return HTTPResponse{}, fail(http.StatusBadGateway, "request to %q failed: %s", c.Name, redact(errString(err)))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	redact := redactor(secret)
 	out := HTTPResponse{Connection: c.Name, StatusCode: resp.StatusCode, Headers: map[string]string{}}
 	for _, h := range returnedHeaders {
 		if v := resp.Header.Get(h); v != "" {
@@ -286,10 +293,24 @@ func errString(err error) string {
 
 // applyAuth attaches the credential. It overwrites any header of the same name, and refuses
 // to send a value that could split the header (fail closed).
-func applyAuth(r *http.Request, c config.Connection, secret string) error {
+func applyAuth(r *http.Request, c config.Connection, secret string, hdrVals map[string]string) error {
 	var name, value string
 	switch c.EffectiveAuth() {
 	case "none":
+		return nil
+	case "headers":
+		hs, err := c.HeaderSecrets()
+		if err != nil {
+			return fail(http.StatusInternalServerError, "%v", err)
+		}
+		for _, h := range hs {
+			if strings.ContainsAny(hdrVals[h.Secret], "\r\n") {
+				return fail(http.StatusServiceUnavailable, "connection %q: credential contains forbidden characters", c.Name)
+			}
+		}
+		for _, h := range hs {
+			r.Header.Set(h.Header, hdrVals[h.Secret])
+		}
 		return nil
 	case "bearer":
 		name, value = "Authorization", "Bearer "+secret

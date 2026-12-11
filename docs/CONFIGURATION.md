@@ -176,8 +176,9 @@ connections:
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `url` | required | Base URL, `https://` (plain `http://` only with `allow_insecure_http: true`). No credentials, query string or fragment in it. Agent paths are appended to it. |
-| `auth` | `bearer` if `secret` is set, else `none` | `bearer`: `Authorization: Bearer <secret>`. `basic`: `Authorization: Basic base64(user:secret)` (needs `user`). `header`: `<header>: <secret>` (needs `header`). `none`: no credential. Always replaces a same-named header sent by the caller; a credential containing CR/LF is refused. |
+| `auth` | `bearer` if `secret` is set, else `none` | `bearer`: `Authorization: Bearer <secret>`. `basic`: `Authorization: Basic base64(user:secret)` (needs `user`). `header`: `<header>: <secret>` (needs `header`). `headers`: several credential headers, each from its own secret (needs `auth_headers: [Header-Name:SECRET_KEY, ...]`; names unique, no `Host`/`Content-Length`/`Transfer-Encoding`/`Connection`/`User-Agent`; every secret must exist or the daemon refuses to start and a call never goes out with a partial credential). `none`: no credential. Always replaces a same-named header sent by the caller; a credential containing CR/LF is refused. |
 | `user` | — | Username for `auth: basic`. |
+| `auth_headers` | — | For `auth: headers`: inline list of `Header-Name:SECRET_KEY`, e.g. `[client_id:API_ID, client_secret:API_SECRET]`. Values are masked in responses and never exported to `exec`. |
 | `header` | — | Header name for `auth: header` (e.g. `X-Api-Key`). |
 | `allow_methods` | `[GET, HEAD]` | Allowed methods among `GET, HEAD, POST, PUT, PATCH, DELETE`. Keep it read-only unless the use case needs more. |
 | `allow_paths` | *(any path under `url`)* | Path patterns (must start with `/`). `*` matches one segment (or a glob inside it, `*.pdf`); a trailing `/**` matches any depth. Matched after the path is validated (`.`, `..`, `?`, `#`, `//` and `\` are refused). |

@@ -310,6 +310,22 @@ func TestConnectionValidation(t *testing.T) {
 		{"basic without user", func() config.Connection { c := good; c.Auth = "basic"; return c }(), "user and secret"},
 		{"header without name", func() config.Connection { c := good; c.Auth = "header"; return c }(), "header and secret"},
 		{"header with colon", func() config.Connection { c := good; c.Auth = "header"; c.Header = "X:Y"; return c }(), "invalid header"},
+		{"ok auth headers", config.Connection{Name: "h", Type: "http", URL: "https://x.example", Auth: "headers", AuthHeaders: []string{"client_id:A_ID", "userId:A_USER"}}, ""},
+		{"headers without list", func() config.Connection { c := good; c.Auth = "headers"; return c }(), "auth_headers"},
+		{"headers bad entry", func() config.Connection {
+			c := good
+			c.Auth = "headers"
+			c.AuthHeaders = []string{"client_id"}
+			return c
+		}(), "invalid auth_headers"},
+		{"headers bad secret key", func() config.Connection { c := good; c.Auth = "headers"; c.AuthHeaders = []string{"a:1x"}; return c }(), "invalid auth_headers"},
+		{"headers duplicate", func() config.Connection {
+			c := good
+			c.Auth = "headers"
+			c.AuthHeaders = []string{"X-A:K1", "x-a:K2"}
+			return c
+		}(), "duplicate"},
+		{"headers forbidden name", func() config.Connection { c := good; c.Auth = "headers"; c.AuthHeaders = []string{"Host:K1"}; return c }(), "cannot be used"},
 		{"unknown auth", func() config.Connection { c := good; c.Auth = "kerberos"; return c }(), "invalid auth"},
 		{"bad method", func() config.Connection { c := good; c.AllowMethods = []string{"TRACE"}; return c }(), "unsupported method"},
 		{"relative allow path", func() config.Connection { c := good; c.AllowPaths = []string{"nodes"}; return c }(), "start with '/'"},

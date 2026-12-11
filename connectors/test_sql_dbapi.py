@@ -172,8 +172,34 @@ class TestSafetyRails(Base):
 
     def test_statement_without_result_set_is_refused(self):
         self.assertIn("no result set", self.error("PRAGMA foreign_keys = ON")["error"])
-        # DDL on a read-only database is refused by the engine itself
-        self.assertIn("readonly", self.error("CREATE TEMP TABLE t (a int)")["error"])
+        # DDL is refused by the connector before it reaches the engine (a read-only transaction
+        # would not stop it on MySQL, and SQL Server has no read-only mode at all).
+        self.assertIn("read statements", self.error("CREATE TEMP TABLE t (a int)")["error"])
+
+    def test_writes_are_refused_before_reaching_the_database(self):
+        for q in ("INSERT INTO dossiers (id, ref) VALUES (999, 'EVIL')",
+                  "UPDATE dossiers SET ref = 'x'",
+                  "DELETE FROM dossiers",
+                  "DROP TABLE dossiers",
+                  "CREATE TABLE evil (a int)",
+                  "TRUNCATE dossiers",
+                  "GRANT ALL ON dossiers TO public",
+                  "CALL p()",
+                  "/* select */ DELETE FROM dossiers",
+                  "-- SELECT\nDELETE FROM dossiers",
+                  "  \n DELETE FROM dossiers"):
+            err = self.error(q)
+            self.assertIn("read statements", err["error"], q)
+        con = sqlite3.connect(self.path)
+        self.assertEqual(con.execute("SELECT count(*) FROM dossiers").fetchone()[0], 200)
+        con.close()
+
+    def test_reads_that_do_not_start_with_select_are_allowed(self):
+        self.rows("WITH x AS (SELECT 1 AS a) SELECT a FROM x")
+        self.rows("/* lead */ SELECT 1")
+        self.rows("-- lead\nSELECT 1")
+        self.rows("  SELECT 1")
+        self.rows("VALUES (1)")
 
     def test_statement_timeout_interrupts_a_runaway_query(self):
         err = self.error("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c", timeout=1)
@@ -257,6 +283,19 @@ class TestUnits(unittest.TestCase):
         for bad in ("SELECT 1; SELECT 2", "SELECT 1;\nDROP TABLE t", "SELECT 1; -- c\n SELECT 2", "SELECT 1;'x'"):
             with self.assertRaises(conn.ConnectorError, msg=bad):
                 conn.check_single_statement(bad)
+
+    def test_read_only_guard(self):
+        self.assertEqual(conn.first_word("/* c */ -- c\n  WITH x AS (SELECT 1) SELECT 1"), "WITH")
+        self.assertEqual(conn.first_word("'SELECT'"), "")  # a bare string literal is not a statement
+        self.assertEqual(conn.first_word("'x' SELECT 1"), "SELECT")  # a string literal, then real code
+        for ok in ("SELECT 1", "with x as (select 1) select * from x", "SHOW TABLES", "EXPLAIN SELECT 1", "DESC t"):
+            conn.check_read_only_statement(ok, "mysql")
+        for bad in ("", "INSERT INTO t VALUES (1)", "insert into t values (1)", "DELETE FROM t", "CREATE TABLE t (a int)",
+                    "ALTER TABLE t ADD c int", "DROP TABLE t", "TRUNCATE t", "GRANT SELECT ON t TO u", "EXEC p", "CALL p",
+                    "SET @x = 1", "USE db", "PRAGMA query_only = 0"):
+            with self.assertRaises(conn.ConnectorError, msg=bad):
+                conn.check_read_only_statement(bad, "mysql")
+        conn.check_read_only_statement("PRAGMA table_info(t)", "sqlite")  # SQLite reads only
 
     def test_encode(self):
         import datetime, decimal, uuid

@@ -22,9 +22,12 @@ type Connection struct {
 	// --- type: http ---
 	URL string `yaml:"url" json:"url,omitempty"`
 	// Auth selects how the secret is attached: "bearer" (default when Secret is set),
-	// "basic" (User + Secret), "header" (raw secret in Header), or "none".
-	Auth              string   `yaml:"auth" json:"auth,omitempty"`
-	Header            string   `yaml:"header" json:"-"`
+	// "basic" (User + Secret), "header" (raw secret in Header), "headers" (several, see AuthHeaders), or "none".
+	Auth   string `yaml:"auth" json:"auth,omitempty"`
+	Header string `yaml:"header" json:"-"`
+	// AuthHeaders ("auth: headers") sends several credential headers, each filled from its own
+	// secret. Entries are "Header-Name:SECRET_KEY".
+	AuthHeaders       []string `yaml:"auth_headers" json:"-"`
 	AllowMethods      []string `yaml:"allow_methods" json:"allow_methods,omitempty"` // default GET, HEAD
 	AllowPaths        []string `yaml:"allow_paths" json:"allow_paths,omitempty"`     // empty = anything under URL
 	AllowInsecureHTTP bool     `yaml:"allow_insecure_http" json:"-"`
@@ -111,8 +114,12 @@ func (c Connection) validateHTTP() error {
 		if strings.ContainsAny(c.Header, " \t\r\n:") {
 			return fmt.Errorf("connection %q: invalid header name %q", c.Name, c.Header)
 		}
+	case "headers":
+		if _, err := c.HeaderSecrets(); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("connection %q: invalid auth %q (expected bearer, basic, header or none)", c.Name, c.Auth)
+		return fmt.Errorf("connection %q: invalid auth %q (expected bearer, basic, header, headers or none)", c.Name, c.Auth)
 	}
 	for _, m := range c.AllowMethods {
 		switch strings.ToUpper(m) {
@@ -161,6 +168,55 @@ func (c Connection) validatePostgres() error {
 		return fmt.Errorf("connection %q: invalid port %d", c.Name, c.Port)
 	}
 	return nil
+}
+
+// HeaderPair is one credential header of an "auth: headers" connection.
+type HeaderPair struct{ Header, Secret string }
+
+var headerNameRe = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+// HeaderSecrets parses AuthHeaders ("Name:SECRET_KEY" entries). Names must be valid, unique
+// (case-insensitive), must not be a hop/transport header, and every secret key must be well formed.
+func (c Connection) HeaderSecrets() ([]HeaderPair, error) {
+	if len(c.AuthHeaders) == 0 {
+		return nil, fmt.Errorf("connection %q: auth headers requires auth_headers: [Header:SECRET_KEY, ...]", c.Name)
+	}
+	seen := map[string]bool{}
+	var out []HeaderPair
+	for _, e := range c.AuthHeaders {
+		name, key, ok := strings.Cut(e, ":")
+		name, key = strings.TrimSpace(name), strings.TrimSpace(key)
+		if !ok || !headerNameRe.MatchString(name) || !secretKeyRe.MatchString(key) {
+			return nil, fmt.Errorf("connection %q: invalid auth_headers entry %q (expected Header-Name:SECRET_KEY)", c.Name, e)
+		}
+		switch strings.ToLower(name) {
+		case "host", "content-length", "transfer-encoding", "connection", "user-agent":
+			return nil, fmt.Errorf("connection %q: header %q cannot be used as a credential header", c.Name, name)
+		}
+		l := strings.ToLower(name)
+		if seen[l] {
+			return nil, fmt.Errorf("connection %q: duplicate auth header %q", c.Name, name)
+		}
+		seen[l] = true
+		out = append(out, HeaderPair{Header: name, Secret: key})
+	}
+	return out, nil
+}
+
+// SecretKeys lists every secrets_file key this connection uses (they stay inside the daemon).
+func (c Connection) SecretKeys() []string {
+	keys := append([]string{}, c.Secrets...)
+	if c.Secret != "" {
+		keys = append(keys, c.Secret)
+	}
+	if c.EffectiveAuth() == "headers" {
+		if hs, err := c.HeaderSecrets(); err == nil {
+			for _, h := range hs {
+				keys = append(keys, h.Secret)
+			}
+		}
+	}
+	return keys
 }
 
 // EffectiveAuth returns the auth style, defaulting to bearer when a secret is set, otherwise none.
@@ -260,6 +316,8 @@ func (c *Connection) set(key, val string) {
 		c.Auth = val
 	case "header":
 		c.Header = val
+	case "auth_headers":
+		c.AuthHeaders = parseInlineList(val)
 	case "allow_methods":
 		c.AllowMethods = parseInlineList(val)
 	case "allow_paths":
