@@ -293,10 +293,7 @@ func buildRuntime(cfgPath string) (config.Config, *module.Registry, *auth.KeySto
 	// the environment of commands run by the agent.
 	var connSecrets []string
 	for _, c := range cfg.Connections {
-		if c.Secret != "" {
-			connSecrets = append(connSecrets, c.Secret)
-		}
-		connSecrets = append(connSecrets, c.Secrets...)
+		connSecrets = append(connSecrets, c.SecretKeys()...)
 	}
 
 	aud := audit.NewLogger(cfg.StateDir)

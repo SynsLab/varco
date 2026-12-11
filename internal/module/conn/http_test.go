@@ -272,7 +272,7 @@ func TestHTTPFailClosedWithoutCredential(t *testing.T) {
 	_ = f.store.Reload()
 	f.store.Snapshot() // (no-op: exercise API)
 	bad := f.m.conns["dms"]
-	if err := applyAuth(httptest.NewRequest("GET", "/", nil), bad, "x\r\nX-Injected: 1"); err == nil {
+	if err := applyAuth(httptest.NewRequest("GET", "/", nil), bad, "x\r\nX-Injected: 1", nil); err == nil {
 		t.Fatal("expected header-splitting credential to be refused")
 	}
 	// Reload picks up a rotated value without restart.

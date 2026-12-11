@@ -97,11 +97,7 @@ func New(opts Options) (*Module, error) {
 		if err := c.Validate(); err != nil {
 			return nil, err
 		}
-		needed := append([]string{}, c.Secrets...)
-		if c.Secret != "" {
-			needed = append(needed, c.Secret)
-		}
-		for _, key := range needed {
+		for _, key := range c.SecretKeys() {
 			if v, ok := opts.Secrets.Get(key); !ok || v == "" {
 				return nil, fmt.Errorf("connection %q: secret %q not found in secrets_file", c.Name, key)
 			}
@@ -173,6 +169,27 @@ func (m *Module) credential(c config.Connection) (string, error) {
 		return "", fail(http.StatusServiceUnavailable, "connection %q: credential unavailable", c.Name)
 	}
 	return v, nil
+}
+
+// headerCredentials returns the values of an "auth: headers" connection, failing closed if any is
+// missing (a request is never sent with a partial credential). The map is keyed by secret name.
+func (m *Module) headerCredentials(c config.Connection) (map[string]string, error) {
+	if c.EffectiveAuth() != "headers" {
+		return nil, nil
+	}
+	hs, err := c.HeaderSecrets()
+	if err != nil {
+		return nil, fail(http.StatusInternalServerError, "%v", err)
+	}
+	vals := map[string]string{}
+	for _, h := range hs {
+		v, ok := m.secrets.Get(h.Secret)
+		if !ok || v == "" {
+			return nil, fail(http.StatusServiceUnavailable, "connection %q: credential unavailable", c.Name)
+		}
+		vals[h.Secret] = v
+	}
+	return vals, nil
 }
 
 // redactor masks the connection's credential (and derived forms) in text returned to the agent,
