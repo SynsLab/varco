@@ -309,7 +309,10 @@ func applyAuth(r *http.Request, c config.Connection, secret string, hdrVals map[
 			}
 		}
 		for _, h := range hs {
-			r.Header.Set(h.Header, hdrVals[h.Secret])
+			// Sent with the exact case configured (like curl would), not Go's canonical form;
+			// any same-named header (case-insensitive) set earlier is dropped first.
+			r.Header.Del(h.Header)
+			r.Header[h.Header] = []string{hdrVals[h.Secret]}
 		}
 		return nil
 	case "bearer":

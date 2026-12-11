@@ -28,7 +28,7 @@ var headerSecrets = map[string]string{"A_ID": "id-1234", "A_SECRET": "sec-5678",
 func TestHTTPMultiHeaderAuth(t *testing.T) {
 	up := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		// A careless upstream echoing a credential back.
-		_, _ = w.Write([]byte("echo:" + r.Header.Get("password") + ":" + r.Header.Get("client_id")))
+		_, _ = w.Write([]byte("echo:" + r.Header.Get("password") + ":" + r.Header.Get("client_id"))) //nolint:gosec // test upstream
 	})
 	f := newFixture(t, []config.Connection{headersConn(up.URL)}, headerSecrets, nil)
 
@@ -59,11 +59,23 @@ func TestHTTPMultiHeaderFailsClosed(t *testing.T) {
 	}
 	// A value that could split a header is refused before anything is sent (a dotenv file cannot
 	// carry a newline, so this defensive check is exercised directly).
-	req := httptest.NewRequest("GET", "/", nil)
-	err := applyAuth(req, headersConn(up.URL), "", map[string]string{"A_ID": "ok-1234", "A_SECRET": "ok-1234", "A_USER": "ok-1234", "A_PASS": "x\r\nX-Evil: 1"})
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	req.Header.Set("Password", "agent-value")                                                                                                                    // a same-named header set earlier must not survive
+	err := applyAuth(req, headersConn(up.URL), "", map[string]string{"A_ID": "ok-1234", "A_SECRET": "ok-1234", "A_USER": "ok-1234", "A_PASS": "x\r\nX-Evil: 1"}) //nolint:gosec // test fixtures
 	errStatus(t, err, http.StatusServiceUnavailable)
 	if req.Header.Get("X-Evil") != "" || up.hits != 0 {
 		t.Fatal("nothing must be sent")
+	}
+
+	// Header names keep the configured case and replace any same-named header.
+	req = httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", nil)
+	req.Header.Set("Userid", "agent-value")
+	vals := map[string]string{"A_ID": "i", "A_SECRET": "s", "A_USER": "u-1234", "A_PASS": "p"}
+	if err := applyAuth(req, headersConn(up.URL), "", vals); err != nil {
+		t.Fatal(err)
+	}
+	if got := req.Header["userId"]; len(got) != 1 || got[0] != "u-1234" || len(req.Header["Userid"]) != 0 { //nolint:staticcheck // raw map access on purpose: exact wire case
+		t.Fatalf("headers = %v", req.Header)
 	}
 }
 
